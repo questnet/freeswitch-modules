@@ -1,69 +1,99 @@
-//! `uuid_audio_fork` arguments, already split into tokens the way FreeSWITCH splits API commands,
-//! turned into a [`Command`].
+//! Parses `uuid_audio_fork` arguments into a [`Command`].
 //!
-//! Rates are plain integers and only `ws://` / `wss://` URLs are accepted: no caller sends anything else.
+//! Callers pass tokens already split the way FreeSWITCH splits API commands. Rates are plain
+//! integers and only `ws://` and `wss://` URLs are accepted.
 
 use std::fmt;
 use std::str::FromStr;
 
 use tokio_tungstenite::tungstenite::http::Uri;
 
+/// Default media bug name used when the caller does not specify one.
 pub const DEFAULT_BUGNAME: &str = "audio_fork";
-/// Upper bound for both sample rates; the capture buffer grows with the rate.
+/// Upper bound for capture and playout sample rates because the capture buffer grows with rate.
 pub const MAX_SAMPLE_RATE: u32 = 64000;
 
+/// A parsed `uuid_audio_fork` command targeting one FreeSWITCH session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub session: String,
     pub action: Action,
 }
 
+/// The subcommand to run on a session's audio fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Start(Start),
     Stop {
         bugname: String,
-        /// Sent as the final frame before closing; `None` without arguments or when the only one does
-        /// not look like JSON, which the C module took as the bugname.
+        /// Final text frame sent before closing. It is `None` when omitted or when a single
+        /// argument does not look like JSON and is parsed as the bugname.
         text: Option<String>,
     },
-    /// Without a text it only checks that the fork exists, as the C module did.
+    /// Sends one text frame, or checks that the fork exists when `text` is `None`.
     SendText {
         bugname: String,
-        /// `None` when the only argument does not look like JSON, which the C module took as the bugname;
-        /// the command then only checks that the fork exists.
+        /// `None` when the single argument does not look like JSON and is parsed as the bugname.
         text: Option<String>,
     },
 }
 
+/// Parameters for starting a new audio fork on a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Start {
     pub url: WsUrl,
     pub bugname: String,
-    /// Sent as the first text frame once connected, ahead of any queued `send_text`.
+    /// First text frame sent once connected, ahead of queued `send_text` frames. It is `None`
+    /// when omitted or empty.
     pub metadata: Option<String>,
     pub direction: Direction,
 }
 
-/// Server audio is played to the caller (write-replace) only when bidi enable, stream and rate are all set.
+/// Audio directions enabled for a fork.
+///
+/// Server audio is played to the caller (write-replace) only when bidi enable, stream, and a
+/// non-zero rate are all provided.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
-    /// The call's audio to the server only.
+    /// Captures call audio to the server only.
     Capture(Capture),
-    /// The call's audio to the server, and server audio played to the caller.
+    /// Captures call audio to the server and plays server audio to the caller.
     Bidi(Capture, Playout),
-    /// `playback`: server audio played to the caller, nothing sent.
+    /// Plays server audio to the caller without capturing call audio.
     Playback(Playout),
 }
 
+impl Direction {
+    pub fn capture(&self) -> Option<Capture> {
+        match *self {
+            Direction::Capture(capture) | Direction::Bidi(capture, _) => Some(capture),
+            Direction::Playback(_) => None,
+        }
+    }
+
+    pub fn playout(&self) -> Option<Playout> {
+        match *self {
+            Direction::Capture(_) => None,
+            Direction::Bidi(_, playout) | Direction::Playback(playout) => Some(playout),
+        }
+    }
+}
+
+/// Capture stream mix mode and target sample rate sent to the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capture {
     pub mix: Mix,
-    /// The rate audio is sent to the server at.
+    /// Target rate at which captured audio is sent to the server.
     pub rate: CaptureRate,
 }
 
-/// A multiple of 8000 up to [`MAX_SAMPLE_RATE`]; only built through `try_from`.
+impl Capture {
+    pub fn channels(&self) -> usize {
+        if self.mix == Mix::Stereo { 2 } else { 1 }
+    }
+}
+
+/// Validated capture sample rate: a multiple of 8000 up to [`MAX_SAMPLE_RATE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CaptureRate(u32);
 
@@ -86,45 +116,25 @@ impl TryFrom<u32> for CaptureRate {
     }
 }
 
+/// Channel selection for captured call audio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mix {
-    /// The read stream only (what the caller says).
+    /// Read stream only (what the caller says).
     Mono,
-    /// Read and write stream mixed into one channel.
+    /// Read and write streams mixed into one channel.
     Mixed,
-    /// Read stream in channel 0, write stream in channel 1.
+    /// Read stream in channel 0 and write stream in channel 1.
     Stereo,
 }
 
+/// Playout configuration for server audio sent back to the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Playout {
-    /// The rate the server sends audio at.
+    /// Sample rate of the L16 audio frames sent by the server.
     pub rate: u32,
 }
 
-impl Direction {
-    pub fn capture(&self) -> Option<Capture> {
-        match *self {
-            Direction::Capture(capture) | Direction::Bidi(capture, _) => Some(capture),
-            Direction::Playback(_) => None,
-        }
-    }
-
-    pub fn playout(&self) -> Option<Playout> {
-        match *self {
-            Direction::Capture(_) => None,
-            Direction::Bidi(_, playout) | Direction::Playback(playout) => Some(playout),
-        }
-    }
-}
-
-impl Capture {
-    pub fn channels(&self) -> usize {
-        if self.mix == Mix::Stereo { 2 } else { 1 }
-    }
-}
-
-/// A `ws://` or `wss://` URL with a host; only built by parsing, so the scheme is checked once.
+/// Validated `ws://` or `wss://` URL with a non-empty host and lower-case scheme.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WsUrl {
     uri: Uri,
@@ -136,13 +146,12 @@ impl WsUrl {
         &self.uri
     }
 
-    /// `wss://`.
+    /// Returns whether this URL uses TLS (`wss://`).
     pub fn tls(&self) -> bool {
         self.tls
     }
 
-    /// The host to connect to, without the brackets of an IPv6 literal, and the port, 443 or 80 by
-    /// default.
+    /// Returns the host without IPv6 brackets and the port (defaulting to 443 or 80).
     pub fn address(&self) -> (&str, u16) {
         let host = self.uri.host().expect("checked when parsed");
         let host = host
@@ -167,7 +176,7 @@ impl FromStr for WsUrl {
         if !matches!(scheme.as_str(), "ws" | "wss") || uri.host().is_none_or(str::is_empty) {
             return Err(invalid());
         }
-        // tungstenite only connects to a lower-case scheme; `WS://` was accepted by the C module
+        // Lower-case the scheme because tungstenite rejects upper-case schemes like WS://.
         let mut parts = uri.into_parts();
         parts.scheme = Some(scheme.parse().unwrap());
         Ok(WsUrl {
@@ -183,11 +192,12 @@ impl fmt::Display for WsUrl {
     }
 }
 
+/// Error returned when `uuid_audio_fork` arguments cannot be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    /// Malformed arguments, answered with the usage.
+    /// Malformed arguments, answered with the usage string.
     Usage(String),
-    /// A subcommand this module does not have (any more), answered with `-ERR`.
+    /// A subcommand this module does not support, answered with `-ERR`.
     Unsupported(String),
 }
 
@@ -200,6 +210,7 @@ impl fmt::Display for ParseError {
     }
 }
 
+/// Parses pre-split `uuid_audio_fork` argument tokens into a [`Command`].
 pub fn parse(tokens: &[String]) -> Result<Command, ParseError> {
     let usage = |reason: &str| Err(ParseError::Usage(reason.to_string()));
     let [session, sub, args @ ..] = tokens else {
@@ -225,7 +236,7 @@ pub fn parse(tokens: &[String]) -> Result<Command, ParseError> {
     })
 }
 
-/// `[bugname] [text]`: two arguments are both, a single one is the text if it looks like JSON.
+/// Disambiguates `[bugname] [text]`: a lone argument is the text if it starts like JSON.
 fn bugname_and_text(args: &[String]) -> (String, Option<String>) {
     match args {
         [] => (DEFAULT_BUGNAME.to_string(), None),
@@ -239,7 +250,7 @@ fn looks_like_json(token: &str) -> bool {
     token.starts_with('{') || token.starts_with('[')
 }
 
-/// `<url> <mix> <rate> [bugname] [metadata] [bidi enable] [bidi stream] [bidi rate]`
+/// Parses `<url> <mix> <rate> [bugname] [metadata] [bidi enable] [bidi stream] [bidi rate]`.
 fn parse_start(args: &[String]) -> Result<Start, String> {
     let [url, mix, rate, rest @ ..] = args else {
         return Err("start needs <url> <mix> <rate>".to_string());
@@ -252,7 +263,7 @@ fn parse_start(args: &[String]) -> Result<Start, String> {
         [] => {}
         [one] if looks_like_json(one) => metadata = Some(one.clone()),
         [one] => bugname = one.clone(),
-        // the bidi fields only count when all five optional arguments are given
+        // The bidi fields only take effect when all five optional arguments are present.
         [name, meta, enable, stream, bidi_rate] => {
             if !name.is_empty() {
                 bugname = name.clone();
@@ -266,10 +277,11 @@ fn parse_start(args: &[String]) -> Result<Start, String> {
                 playout = Some(Playout { rate });
             }
         }
-        [name, meta, ..] => {
+        [name, meta] | [name, meta, _] | [name, meta, _, _] => {
             bugname = name.clone();
             metadata = Some(meta.clone()).filter(|m| !m.is_empty());
         }
+        _ => return Err("too many arguments for start".to_string()),
     }
     let mix = match mix.as_str() {
         "mono" => Mix::Mono,
@@ -293,7 +305,7 @@ fn parse_start(args: &[String]) -> Result<Start, String> {
     let direction = match playout {
         None => Direction::Capture(capture),
         Some(playout) if !playback => Direction::Bidi(capture, playout),
-        // playback sends nothing, so a mix that also captures the write stream is a mistake
+        // Playback captures nothing, so a mix that includes the write stream is rejected.
         Some(_) if mix != Mix::Mono => {
             return Err("playback captures nothing, its mix must be mono".to_string());
         }
@@ -322,7 +334,7 @@ mod tests {
     use super::*;
 
     proptest! {
-        // the rarest branches (all ten start tokens valid) come up about once in 200 cases
+        // The rarest branches (all ten start tokens valid) come up about once in 200 cases.
         #![proptest_config(ProptestConfig::with_cases(10_000))]
         #[test]
         fn parse_follows_the_c_rules(argv in argv()) {
@@ -332,6 +344,32 @@ mod tests {
             });
             prop_assert_eq!(strip(parse(&argv)), c_rules(&argv));
         }
+    }
+
+    #[test]
+    fn schemes_are_lower_cased_for_tungstenite() {
+        let argv = tokens(&["u", "start", "WSS://host/p", "mono", "8k"]);
+        let Action::Start(start) = parse(&argv).unwrap().action else {
+            panic!()
+        };
+        assert_eq!(start.url.uri().scheme_str(), Some("wss"));
+        assert!(start.url.tls());
+    }
+
+    #[test]
+    fn rates_are_strict_integers() {
+        for rate in ["8000x", " 8000", "4294975296"] {
+            let argv = tokens(&["u", "start", "ws://h/", "mono", rate]);
+            assert!(matches!(parse(&argv), Err(ParseError::Usage(_))), "{rate}");
+        }
+    }
+
+    #[test]
+    fn extra_tokens_beyond_ten_are_rejected() {
+        let argv = tokens(&[
+            "u", "start", "ws://h/", "mono", "8k", "bug", "{}", "true", "true", "8000", "extra",
+        ]);
+        assert!(matches!(parse(&argv), Err(ParseError::Usage(_))));
     }
 
     /// The C module's branch structure, transcribed with argv indexing (plus the intended
@@ -371,7 +409,9 @@ mod tests {
             let mut metadata = None;
             let mut playout = None;
             let mut bidi_rate = 0;
-            if argc > 9 {
+            if argc > 10 {
+                return usage();
+            } else if argc > 9 {
                 if !argv[5].is_empty() {
                     bugname = argv[5].clone();
                 }
@@ -427,7 +467,13 @@ mod tests {
             {
                 return usage();
             }
-            // built directly, so a rate the parser wrongly rejects shows up as a difference
+            let mut parts = url.into_parts();
+            parts.scheme = Some(scheme.parse().unwrap());
+            let expected_url = WsUrl {
+                uri: Uri::from_parts(parts).unwrap(),
+                tls: scheme == "wss",
+            };
+            // Built directly so a rate the parser wrongly rejects shows up as a difference.
             let capture = Capture {
                 mix,
                 rate: CaptureRate(rate),
@@ -438,8 +484,7 @@ mod tests {
                 Some((playout, true)) => Direction::Playback(playout),
             };
             Action::Start(Start {
-                // the parser must accept every URL the rules above accept
-                url: argv[2].parse().unwrap(),
+                url: expected_url,
                 bugname,
                 metadata,
                 direction,
@@ -453,7 +498,7 @@ mod tests {
         })
     }
 
-    /// Mostly well-formed commands of each shape, so that every branch comes up often, plus junk.
+    /// Mostly well-formed commands of each shape so every branch comes up often, plus junk.
     fn argv() -> impl Strategy<Value = Vec<String>> {
         let start = positions(
             &[
@@ -473,8 +518,9 @@ mod tests {
                 &["true", "playback", "false", ""],
                 &["true", "false", ""],
                 &["0", "8000", "16000", "72000", "x", ""],
+                &["extra"],
             ],
-            5..=10,
+            5..=11,
         );
         let text = &["bug", "", "{\"a\":1}", "[1]", "x"][..];
         let text = positions(
@@ -501,11 +547,10 @@ mod tests {
             "ws://h/",
             "true",
         ][..];
-        let junk = positions(&[all; 10], 0..=10);
+        let junk = positions(&[all; 11], 0..=11);
         prop_oneof![start, text, junk]
     }
 
-    /// One vocabulary per position.
     fn positions(
         vocabularies: &[&'static [&'static str]],
         lengths: std::ops::RangeInclusive<usize>,
@@ -522,51 +567,7 @@ mod tests {
             .boxed()
     }
 
-    #[test]
-    fn short_start_never_plays_out() {
-        let cmd = parse(&tokens(&[
-            "u", "start", "ws://h/", "mono", "8k", "bug", "{}", "true",
-        ]))
-        .unwrap();
-        let Action::Start(start) = cmd.action else {
-            panic!()
-        };
-        assert!(matches!(start.direction, Direction::Capture(_)));
-    }
-
     fn tokens(s: &[&str]) -> Vec<String> {
         s.iter().map(|t| t.to_string()).collect()
-    }
-
-    #[test]
-    fn playback_mode_stops_reading_the_caller() {
-        let argv = tokens(&[
-            "u", "start", "ws://h/", "mono", "8k", "bug", "", "playback", "true", "16000",
-        ]);
-        let Action::Start(start) = parse(&argv).unwrap().action else {
-            panic!()
-        };
-        assert_eq!(start.metadata, None);
-        assert_eq!(
-            start.direction,
-            Direction::Playback(Playout { rate: 16000 })
-        );
-    }
-
-    #[test]
-    fn schemes_are_lower_cased_for_tungstenite() {
-        let argv = tokens(&["u", "start", "WSS://host/p", "mono", "8k"]);
-        let Action::Start(start) = parse(&argv).unwrap().action else {
-            panic!()
-        };
-        assert_eq!(start.url.uri().scheme_str(), Some("wss"));
-    }
-
-    #[test]
-    fn rates_are_strict_integers() {
-        for rate in ["8000x", " 8000", "4294975296"] {
-            let argv = tokens(&["u", "start", "ws://h/", "mono", rate]);
-            assert!(matches!(parse(&argv), Err(ParseError::Usage(_))), "{rate}");
-        }
     }
 }
