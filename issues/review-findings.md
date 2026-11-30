@@ -58,7 +58,6 @@ Dropped compared to the C module: the subcommands `pause`, `resume`, `graceful-s
 ## Verification gaps
 
 - `wss://` is not tested: no scenario uses TLS.
-- Not built against fs-image's FreeSWITCH tree yet (rebuild step 8): the bindings are generated from the headers of this repo's test image, FreeSWITCH 1.11.3 built with a minimal module set.
 - The manual IVR conversation against audio-knife (`configuration/fs290`, `cr-901`, rebuild step 5) has not been done.
 - In the real-FS playout scenarios the first played frame does not appear in leg B's recording, with the C module as well; assumed to be the recording starting, not checked further.
 - `playback_mode` failed once in about 80 runs (2026-10-12) with the second played frame missing from leg B's recording ("gap after counter sample 159", samples 161–320); not reproduced in 60 runs of the committed and the changed code each. Assumed to be the same loss at the recording's start, not checked further.
