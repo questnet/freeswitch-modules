@@ -162,10 +162,7 @@ async fn two_forks(fs: &FreeSwitch) {
         }
     }
     let after = samples(&two.audio(8000).await);
-    assert!(
-        after.iter().all(|&s| s != 0),
-        "second fork stalled after the first stopped"
-    );
+    assert_counter(&after);
     call.fork("stop two").await;
     call.hangup().await;
 }
@@ -279,16 +276,6 @@ async fn bidi_playout(fs: &FreeSwitch) {
         );
         call.fork("stop pb").await;
         call.hangup().await;
-    }
-}
-
-/// Streams `seconds` of the running counter (from 1) in frames that split samples.
-fn send_counter(conn: &test_server::Conn, rate: u32, seconds: u32) {
-    let bytes: Vec<u8> = (1..=rate * seconds)
-        .flat_map(|i| (i as i16).to_le_bytes())
-        .collect();
-    for chunk in bytes.chunks(333) {
-        conn.send_binary(chunk.to_vec());
     }
 }
 
@@ -415,21 +402,6 @@ async fn hangup_races(fs: &FreeSwitch) {
     assert!(sink.accepted() > 0);
 }
 
-/// Waits until the server has no connection left open.
-async fn all_closed(sink: &Sink) {
-    for _ in 0..150 {
-        if sink.open() == 0 {
-            return;
-        }
-        time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!(
-        "{} of {} connections left open",
-        sink.open(),
-        sink.accepted()
-    );
-}
-
 /// Unloading with live forks removes their bugs and closes their sockets; the calls survive.
 async fn unload_with_live_forks(fs: &FreeSwitch) {
     let sink = Sink::start(Duration::ZERO).await;
@@ -539,4 +511,29 @@ async fn unload_during_hangups(fs: &FreeSwitch) {
     fs.event(&call.a, "after", "mod_audio_fork::connect").await;
     call.hangup().await;
     all_closed(&sink).await;
+}
+
+/// Streams `seconds` of the running counter (from 1) in frames that split samples.
+fn send_counter(conn: &test_server::Conn, rate: u32, seconds: u32) {
+    let bytes: Vec<u8> = (1..=rate * seconds)
+        .flat_map(|i| (i as i16).to_le_bytes())
+        .collect();
+    for chunk in bytes.chunks(333) {
+        conn.send_binary(chunk.to_vec());
+    }
+}
+
+/// Waits until the server has no connection left open.
+async fn all_closed(sink: &Sink) {
+    for _ in 0..150 {
+        if sink.open() == 0 {
+            return;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "{} of {} connections left open",
+        sink.open(),
+        sink.accepted()
+    );
 }
