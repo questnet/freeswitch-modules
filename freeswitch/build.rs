@@ -1,14 +1,60 @@
-//! Generates the FreeSWITCH bindings against the headers being built against (D10), so they
-//! cannot drift from the FreeSWITCH version the module is loaded into.
+//! Generates FreeSWITCH FFI bindings at build time against the target headers
+//! (`docs/rust-rebuild-plan.md`), preventing ABI drift from the host FreeSWITCH build.
 //!
-//! - `FREESWITCH_INCLUDE_DIR` (required): the include path(s), `:`-separated, e.g. the installed
-//!   `/usr/local/freeswitch/include/freeswitch`.
-//! - `FREESWITCH_LIB_DIR` (optional): where `libfreeswitch.so` is; links it when set. Unset, the
-//!   symbols stay undefined and are resolved by the `freeswitch` process at load time.
+//! - `FREESWITCH_INCLUDE_DIR` (required): `:`-separated include paths (e.g.
+//!   `/usr/local/freeswitch/include/freeswitch`).
+//! - `FREESWITCH_LIB_DIR` (optional): directory containing `libfreeswitch.so`; when unset, symbols
+//!   stay undefined and resolve against the `freeswitch` process at load time.
 
-use std::{env, path::PathBuf};
+use std::env;
+use std::path::PathBuf;
 
-/// Only what mod_audio_fork calls (D2); several entry points are macros around these.
+fn main() {
+    println!("cargo:rerun-if-env-changed=FREESWITCH_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=FREESWITCH_LIB_DIR");
+
+    let include = env::var_os("FREESWITCH_INCLUDE_DIR")
+        .expect("FREESWITCH_INCLUDE_DIR must name the FreeSWITCH include directory (see freeswitch/build.rs)");
+
+    let mut builder = bindgen::Builder::default()
+        .header_contents("wrapper.h", "#include <switch.h>\n")
+        .use_core()
+        .derive_debug(true)
+        .derive_default(true)
+        .layout_tests(false)
+        .default_enum_style(bindgen::EnumVariation::ModuleConsts)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    for dir in env::split_paths(&include) {
+        builder = builder.clang_arg(format!("-I{}", dir.display()));
+    }
+    for f in FUNCTIONS {
+        builder = builder.allowlist_function(f);
+    }
+    for t in TYPES {
+        builder = builder.allowlist_type(t);
+    }
+    for v in VARS {
+        builder = builder.allowlist_var(v);
+    }
+    let bindings = builder
+        .generate()
+        .expect("generating the FreeSWITCH bindings");
+
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bindings.rs");
+    bindings
+        .write_to_file(&out)
+        .expect("writing the FreeSWITCH bindings");
+
+    if let Some(lib) = env::var_os("FREESWITCH_LIB_DIR") {
+        println!(
+            "cargo:rustc-link-search=native={}",
+            PathBuf::from(lib).display()
+        );
+        println!("cargo:rustc-link-lib=dylib=freeswitch");
+    }
+}
+
+/// Allowlisted FreeSWITCH C functions called by `mod_audio_fork`; several C macros expand to these.
 const FUNCTIONS: &[&str] = &[
     "switch_loadable_module_create_module_interface",
     "switch_loadable_module_create_interface",
@@ -62,48 +108,3 @@ const VARS: &[&str] = &[
     "SWITCH_RECOMMENDED_BUFFER_SIZE",
     "SWITCH_RESAMPLE_QUALITY",
 ];
-
-fn main() {
-    println!("cargo:rerun-if-env-changed=FREESWITCH_INCLUDE_DIR");
-    println!("cargo:rerun-if-env-changed=FREESWITCH_LIB_DIR");
-
-    let include = env::var_os("FREESWITCH_INCLUDE_DIR")
-        .expect("FREESWITCH_INCLUDE_DIR must name the FreeSWITCH include directory (see freeswitch/build.rs)");
-
-    let mut builder = bindgen::Builder::default()
-        .header_contents("wrapper.h", "#include <switch.h>\n")
-        .use_core()
-        .derive_debug(true)
-        .derive_default(true)
-        .layout_tests(false)
-        .default_enum_style(bindgen::EnumVariation::ModuleConsts)
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
-    for dir in env::split_paths(&include) {
-        builder = builder.clang_arg(format!("-I{}", dir.display()));
-    }
-    for f in FUNCTIONS {
-        builder = builder.allowlist_function(f);
-    }
-    for t in TYPES {
-        builder = builder.allowlist_type(t);
-    }
-    for v in VARS {
-        builder = builder.allowlist_var(v);
-    }
-    let bindings = builder
-        .generate()
-        .expect("generating the FreeSWITCH bindings");
-
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("bindings.rs");
-    bindings
-        .write_to_file(&out)
-        .expect("writing the FreeSWITCH bindings");
-
-    if let Some(lib) = env::var_os("FREESWITCH_LIB_DIR") {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            PathBuf::from(lib).display()
-        );
-        println!("cargo:rustc-link-lib=dylib=freeswitch");
-    }
-}
