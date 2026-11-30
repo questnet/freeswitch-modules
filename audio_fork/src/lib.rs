@@ -1,5 +1,7 @@
-//! The mod_audio_fork core. It never names a FreeSWITCH type (testing T1): the glue in
-//! `mod_audio_fork` turns FreeSWITCH callbacks into calls on this crate.
+//! The `mod_audio_fork` core, independent of FreeSWITCH types.
+//!
+//! Design decisions live in `docs/rust-rebuild-plan.md` and test tiers in `docs/testing-plan.md`.
+//! The `mod_audio_fork` crate turns FreeSWITCH callbacks into calls on this crate.
 
 pub mod api;
 pub mod events;

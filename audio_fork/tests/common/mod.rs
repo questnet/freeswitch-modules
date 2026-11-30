@@ -1,21 +1,23 @@
-//! The fake host and fork setup shared by the simulation tests.
+//! Fake host and fork setup shared by the simulation and panic integration tests.
 
 #![allow(dead_code)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use audio_fork::api::{Capture, CaptureRate, Mix};
+use audio_fork::api::{Capture, CaptureRate, Direction, Mix, Playout};
 use audio_fork::events::EventQueue;
 use audio_fork::fork::{
     Config, Event, Fork, ForkHandle, ForkId, Host, MediaSide, Resamplers, Timeouts,
 };
-use tokio::{runtime::Handle, sync::Notify, time};
+use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio::time;
 
-/// 20 ms at 8 kHz.
+/// 20 ms of L16 audio at 8 kHz.
 pub const FRAME: [i16; 160] = [7; 160];
 
-/// Records what the core asks of the host.
+/// Records every event, `break_playback`, and `end` call issued by the core.
 #[derive(Debug, Default)]
 pub struct FakeHost {
     events: Mutex<Vec<Event>>,
@@ -74,6 +76,23 @@ pub fn start_with(
     playout_rate: Option<u32>,
     timeouts: Timeouts,
 ) -> (MediaSide, ForkHandle, Arc<FakeHost>) {
+    let capture = Capture {
+        mix: Mix::Mono,
+        rate: CaptureRate::try_from(8000).unwrap(),
+    };
+    let direction = match playout_rate {
+        Some(rate) => Direction::Bidi(capture, Playout { rate }),
+        None => Direction::Capture(capture),
+    };
+    start_direction(url, metadata, direction, timeouts)
+}
+
+pub fn start_direction(
+    url: &str,
+    metadata: Option<&str>,
+    direction: Direction,
+    timeouts: Timeouts,
+) -> (MediaSide, ForkHandle, Arc<FakeHost>) {
     let host = Arc::new(FakeHost::default());
     let config = Config {
         id: ForkId {
@@ -81,12 +100,8 @@ pub fn start_with(
             bugname: "bug".to_string(),
         },
         url: url.parse().unwrap(),
-        capture: Some(Capture {
-            mix: Mix::Mono,
-            rate: CaptureRate::try_from(8000).unwrap(),
-        }),
+        direction,
         codec_rate: 8000,
-        playout_rate,
         timeouts,
     };
     let events = EventQueue::start(host.clone(), &Handle::current());

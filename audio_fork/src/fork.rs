@@ -1,9 +1,8 @@
-//! A fork of one call's audio to one WebSocket server, and the ports to the host.
+//! Lifecycle, audio handles, and host ports for one audio fork.
 //!
-//! [`Fork::start`] spawns the socket task and returns the two sides the host holds: the
-//! [`MediaSide`], owned by the media thread (the bug's user data), and the [`ForkHandle`] for
-//! control from API calls. Neither holds a session; the task reaches the host only through
-//! [`Host`], keyed by session UUID, so a hung-up call simply makes those calls no-ops.
+//! [`Fork::start`] spawns the socket task and returns a [`MediaSide`] split into disjoint capture,
+//! playout, and lifecycle handles so the host can drive read and write-replace callbacks on
+//! separate threads without contention or aliasing, plus a cloneable [`ForkHandle`] for API control.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -24,12 +23,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
 
-use crate::api::{Capture, WsUrl};
+use crate::api::{Direction, WsUrl};
 use crate::events::EventQueue;
 use crate::playout::{Playout, Prebuffer};
 use crate::socket;
 
-/// The custom events a fork fires (all `SWITCH_EVENT_CUSTOM`, reserved on load).
+/// Custom FreeSWITCH event subclasses fired by a fork (all reserved on load and freed on unload).
 pub const SUBCLASSES: [&CStr; 7] = [
     c"mod_audio_fork::connect",
     c"mod_audio_fork::connect_failed",
@@ -40,14 +39,14 @@ pub const SUBCLASSES: [&CStr; 7] = [
     c"mod_audio_fork::buffer_overrun",
 ];
 
-/// Longest text frame accepted, for the start metadata and each `send_text`; longer is an error, never truncated.
+/// Maximum length in bytes for start metadata and each `send_text` frame; longer text is rejected.
 pub const MAX_TEXT_LEN: usize = 1024 * 1024;
 const MAX_QUEUED_TEXTS: usize = 1024;
 const MAX_QUEUED_TEXT_BYTES: usize = 4 * 1024 * 1024;
 /// Capture buffered while the server is slow, in seconds of audio at the target rate.
 const CAPTURE_BUFFER_SECS: usize = 2;
 
-/// One fork: the call it is attached to and the bug's name, which tells several forks on one call apart.
+/// Identifies one fork by its FreeSWITCH session UUID and media bug name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForkId {
     pub session: String,
@@ -60,17 +59,18 @@ impl fmt::Display for ForkId {
     }
 }
 
+/// Custom event emitted by a fork to its host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Connect,
     ConnectFailed {
         reason: String,
     },
-    /// From the server's `disconnect` message (its `data`), or `None` when the connection dropped.
+    /// Server `disconnect` message payload (`data`), or `None` when the connection dropped.
     Disconnect(Option<String>),
-    /// From the server's `error` message (its `data`), or from a panic in the fork.
+    /// Server `error` message payload (`data`), a panic reason, or `None` when `data` was omitted.
     Error(Option<String>),
-    /// A server `json` message, whole.
+    /// Server `json` message serialized whole.
     Json(String),
     KillAudio,
     BufferOverrun,
@@ -99,39 +99,38 @@ impl Event {
     }
 }
 
-/// What the core needs from the host, keyed by session UUID so a hung-up call makes it a no-op.
+/// Host callbacks required by the core, keyed by session UUID so a hung-up call is a no-op.
 pub trait Host: Send + Sync + 'static {
     fn fire(&self, fork: &ForkId, event: Event);
-    /// Interrupts whatever the channel is playing (`CF_BREAK`).
+    /// Interrupts active playback on the channel (`CF_BREAK`).
     fn break_playback(&self, session: &str);
-    /// Removes the fork's bug after its task died; the bug's CLOSE follows as for a `stop`.
+    /// Removes the fork's media bug after its socket task panicked.
     fn end(&self, fork: &ForkId);
 }
 
-/// Converts interleaved samples between two rates; implemented by the host (testing T13).
+/// Converts interleaved L16 samples between two sample rates.
 pub trait Resample: Send {
     fn process(&mut self, input: &[i16], output: &mut Vec<i16>);
 }
 
+/// Configuration for starting one audio fork.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub id: ForkId,
     pub url: WsUrl,
-    /// The audio sent to the server; `None` for playback, which sends none.
-    pub capture: Option<Capture>,
-    /// The rate frames arrive at from the media thread.
+    pub direction: Direction,
+    /// Sample rate of frames delivered by the host media thread; must be non-zero.
     pub codec_rate: u32,
-    /// The rate the server sends audio at, when it is played to the caller (write-replace).
-    pub playout_rate: Option<u32>,
     pub timeouts: Timeouts,
 }
 
-/// Resamplers from the host, each `None` where the rates match.
+/// Optional host resamplers; each is `None` when source and destination rates match or the
+/// direction is inactive.
 #[derive(Default)]
 pub struct Resamplers {
-    /// Codec rate to the rate sent to the server, interleaved for stereo.
+    /// Resamples captured audio from the codec rate to the server rate (interleaved for stereo).
     pub capture: Option<Box<dyn Resample>>,
-    /// Server rate to the codec rate, mono.
+    /// Resamples playout audio from the server rate to the codec rate (mono).
     pub playout: Option<Box<dyn Resample>>,
 }
 
@@ -144,11 +143,12 @@ impl fmt::Debug for Resamplers {
     }
 }
 
+/// Connect and close timeouts for a fork's WebSocket task.
 #[derive(Debug, Clone, Copy)]
 pub struct Timeouts {
-    /// For the TCP connect, TLS and WebSocket handshake together.
+    /// Budget for TCP connect, TLS, and the WebSocket handshake combined.
     pub connect: Duration,
-    /// For sending the remaining texts and the close frame after the bug's CLOSE.
+    /// Budget for flushing queued texts and sending the WebSocket close frame after CLOSE.
     pub close: Duration,
 }
 
@@ -161,6 +161,17 @@ impl Default for Timeouts {
     }
 }
 
+/// Error returned by [`Fork::start`] when initial metadata exceeds [`MAX_TEXT_LEN`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataTooLong;
+
+impl fmt::Display for MetadataTooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("text exceeds 1 MB")
+    }
+}
+
+/// Error returned by [`ForkHandle::send_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextError {
     TooLong,
@@ -179,18 +190,298 @@ impl fmt::Display for TextError {
     }
 }
 
-/// State shared by the media side, the control handle and the socket task.
+/// Where to trigger an injected panic in containment tests (`test-hooks` feature).
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanicIn {
+    /// On the next captured audio frame.
+    Media,
+    /// In the socket task when it next wakes.
+    Task,
+}
+
+/// Entry point for spawning a fork's socket task and creating its media and control handles.
+#[derive(Debug)]
+pub struct Fork;
+
+impl Fork {
+    /// Spawns the socket task on `runtime` with optional initial `metadata` as the first text
+    /// frame. Fails only when `metadata` exceeds [`MAX_TEXT_LEN`].
+    pub fn start(
+        config: Config,
+        metadata: Option<String>,
+        host: Arc<dyn Host>,
+        events: &EventQueue,
+        resamplers: Resamplers,
+        runtime: &Handle,
+    ) -> Result<(MediaSide, ForkHandle), MetadataTooLong> {
+        assert!(config.codec_rate > 0, "codec rate must be positive");
+        let mut state = State::default();
+        if let Some(metadata) = metadata {
+            if metadata.len() > MAX_TEXT_LEN {
+                return Err(MetadataTooLong);
+            }
+            state.bytes = metadata.len();
+            state.texts.push_back(metadata);
+        }
+        let playout = config
+            .direction
+            .playout()
+            .map(|_| Arc::new(Playout::default()));
+        let shared = Arc::new(Shared {
+            id: config.id.clone(),
+            state: Mutex::new(state),
+            wake: Notify::new(),
+            bug_closed: CancellationToken::new(),
+            events: events.clone(),
+            playout: playout.clone(),
+            #[cfg(feature = "test-hooks")]
+            inject: Inject::default(),
+        });
+        let inbound = config.direction.playout().map(|p| socket::Inbound {
+            prebuffer: Prebuffer::new(p.rate, config.codec_rate),
+            resampler: resamplers.playout,
+        });
+        let (capture_side, consumer) = match config.direction.capture() {
+            Some(c) => {
+                let capacity = c.rate.hz() as usize * c.channels() * CAPTURE_BUFFER_SECS;
+                let (producer, consumer) = RingBuffer::new(capacity);
+                (
+                    Some(CaptureSide {
+                        shared: shared.clone(),
+                        runtime: runtime.clone(),
+                        capture: producer,
+                        resampler: resamplers.capture,
+                        resampled: Vec::new(),
+                        overrun_notified: false,
+                    }),
+                    Some(consumer),
+                )
+            }
+            None => (None, None),
+        };
+        let task = runtime.spawn(socket::run(
+            config,
+            shared.clone(),
+            host.clone(),
+            consumer,
+            inbound,
+        ));
+        runtime.spawn(supervise(task, shared.clone(), host, runtime.clone()));
+        let media = MediaSide {
+            capture: capture_side,
+            playout: playout.map(|playout| PlayoutSide { playout }),
+            closer: ForkCloser {
+                shared: shared.clone(),
+                runtime: runtime.clone(),
+            },
+        };
+        Ok((media, ForkHandle { shared }))
+    }
+}
+
+/// The media-thread handles returned by [`Fork::start`].
+///
+/// The fields are independent so the host can access `capture` on the read callback thread and
+/// `playout` on the write-replace callback thread without sharing a mutable borrow.
+#[derive(Debug)]
+pub struct MediaSide {
+    /// Capture path handle; `None` in `Playback` mode.
+    pub capture: Option<CaptureSide>,
+    /// Playout mixing handle; `None` in capture-only mode.
+    pub playout: Option<PlayoutSide>,
+    /// Lifecycle handle that ends the fork when dropped or closed.
+    pub closer: ForkCloser,
+}
+
+impl MediaSide {
+    /// Pushes a captured frame into the capture path (panics in `Playback` mode).
+    pub fn on_read(&mut self, samples: &[i16]) {
+        self.capture
+            .as_mut()
+            .expect("on_read without capture")
+            .on_read(samples);
+    }
+
+    /// Mixes buffered playout audio into an outgoing frame (panics without playout).
+    pub fn on_write_replace(&self, frame: &mut [i16]) -> bool {
+        self.playout
+            .as_ref()
+            .expect("on_write_replace without playout")
+            .on_write_replace(frame)
+    }
+
+    /// Ends the fork at the bug's CLOSE.
+    pub fn on_close(self) {}
+}
+
+/// Single-threaded capture side owned exclusively by the host's read callback; never blocks.
+pub struct CaptureSide {
+    shared: Arc<Shared>,
+    runtime: Handle,
+    capture: Producer<i16>,
+    resampler: Option<Box<dyn Resample>>,
+    resampled: Vec<i16>,
+    overrun_notified: bool,
+}
+
+impl fmt::Debug for CaptureSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CaptureSide")
+            .field("id", &self.shared.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CaptureSide {
+    /// Pushes a captured frame at the codec rate, interleaved for stereo.
+    pub fn on_read(&mut self, samples: &[i16]) {
+        #[cfg(feature = "test-hooks")]
+        if self.shared.inject.media.swap(false, Ordering::AcqRel) {
+            panic!("injected in the media callback");
+        }
+        if self.shared.state.lock().phase != Phase::Open {
+            return;
+        }
+        let samples = match &mut self.resampler {
+            Some(resampler) => {
+                self.resampled.clear();
+                resampler.process(samples, &mut self.resampled);
+                &self.resampled[..]
+            }
+            None => samples,
+        };
+        // Write whole frames only because a partial write would shift stereo channels.
+        match self.capture.write_chunk_uninit(samples.len()) {
+            Ok(chunk) => {
+                chunk.fill_from_iter(samples.iter().copied());
+                self.shared.wake.notify_one();
+            }
+            Err(_) => self.overrun(),
+        }
+    }
+
+    fn overrun(&mut self) {
+        if self.overrun_notified {
+            return;
+        }
+        self.overrun_notified = true;
+        error!(session = %self.shared.id.session, "{}: capture buffer full, dropping frames", self.shared.id);
+        fire_soon(&self.shared, &self.runtime, Event::BufferOverrun);
+    }
+}
+
+/// Thread-safe playout mixing handle for the host's write-replace callback; never blocks.
+#[derive(Debug, Clone)]
+pub struct PlayoutSide {
+    playout: Arc<Playout>,
+}
+
+impl PlayoutSide {
+    /// Mixes buffered server audio into `frame` and returns whether any samples were mixed.
+    pub fn on_write_replace(&self, frame: &mut [i16]) -> bool {
+        self.playout.mix_into(frame)
+    }
+}
+
+/// Lifecycle owner for a fork's media bug; dropping it cancels the socket task.
+#[derive(Debug)]
+pub struct ForkCloser {
+    shared: Arc<Shared>,
+    runtime: Handle,
+}
+
+impl ForkCloser {
+    /// Fires `error` after a contained panic in a media callback while FreeSWITCH prunes the bug.
+    pub fn panicked(&self, message: &str) {
+        fire_soon(&self.shared, &self.runtime, panic_event(message));
+    }
+
+    /// Signals the bug's CLOSE: the task flushes remaining texts, sends Close, and ends.
+    pub fn on_close(self) {}
+}
+
+// Any drop path (a start that lost a race or a panic during CLOSE) must cancel the socket task.
+impl Drop for ForkCloser {
+    fn drop(&mut self) {
+        self.shared.state.lock().begin_closing();
+        self.shared.bug_closed.cancel();
+    }
+}
+
+/// Control handle for API calls (`send_text`, `stop`); cloneable and usable from any thread.
+#[derive(Debug, Clone)]
+pub struct ForkHandle {
+    shared: Arc<Shared>,
+}
+
+impl ForkHandle {
+    #[cfg(feature = "test-hooks")]
+    pub fn inject_panic(&self, place: PanicIn) {
+        let flag = match place {
+            PanicIn::Media => &self.shared.inject.media,
+            PanicIn::Task => &self.shared.inject.task,
+        };
+        flag.store(true, Ordering::Release);
+        self.shared.wake.notify_one();
+    }
+
+    /// Queues one text frame; texts sent before the connection opens go out right after metadata.
+    pub fn send_text(&self, text: String) -> Result<(), TextError> {
+        let mut state = self.shared.state.lock();
+        if matches!(state.phase, Phase::Closing | Phase::Ended) {
+            return Err(TextError::NotOpen);
+        }
+        state.push(text)?;
+        drop(state);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
+    /// Stops accepting new texts and schedules optional `text` as the final frame before Close if
+    /// the connection is open. The fork finishes once the host runs CLOSE.
+    pub fn stop(&self, text: Option<String>) {
+        let mut state = self.shared.state.lock();
+        if let Some(text) = text.filter(|_| state.phase == Phase::Open) {
+            // The connection closes right after, so an over-limit final text is dropped with a warning.
+            if let Err(e) = state.set_final_text(text) {
+                warn!(session = %self.shared.id.session, "{}: final text not sent: {e}", self.shared.id);
+            }
+        }
+        state.begin_closing();
+        drop(state);
+        self.shared.wake.notify_one();
+    }
+
+    /// Reports whether the socket task has already ended (e.g. failed connect or panic).
+    pub fn is_ended(&self) -> bool {
+        self.shared.state.lock().phase == Phase::Ended
+    }
+}
+
+/// Extracts a human-readable message from a caught panic payload.
+pub fn panic_message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map_or("(non-string panic payload)".to_string(), |s| s.to_string()),
+    }
+}
+
+/// State shared by the media handles, the control handle, and the socket task.
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub id: ForkId,
     pub state: Mutex<State>,
-    /// Wakes the task: a frame was pushed, a text queued, or the fork is closing.
+    /// Wakes the task when a capture frame, text, or stop arrives.
     pub wake: Notify,
-    /// Cancelled at the bug's CLOSE; the task then flushes texts, sends the close frame and ends, and no event is queued any more.
+    /// Cancelled at the bug's CLOSE so the task flushes texts, closes the WebSocket, and stops
+    /// queueing events.
     pub bug_closed: CancellationToken,
     events: EventQueue,
     /// Present when server audio is played to the caller.
-    pub playout: Option<Playout>,
+    pub playout: Option<Arc<Playout>>,
     #[cfg(feature = "test-hooks")]
     pub inject: Inject,
 }
@@ -211,7 +502,6 @@ impl Shared {
     }
 }
 
-/// Panics to inject for the containment tests (testing T9).
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Default)]
 pub(crate) struct Inject {
@@ -219,38 +509,29 @@ pub(crate) struct Inject {
     pub task: AtomicBool,
 }
 
-#[cfg(feature = "test-hooks")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanicIn {
-    /// The next captured frame.
-    Media,
-    /// The socket task, when it next wakes.
-    Task,
-}
-
-/// The fork's lifecycle and the texts waiting to be sent, under one lock: whether a text is accepted
-/// depends on the phase. Held only briefly and never across a call into the host, so the media
-/// thread can take it for every frame.
+/// Lifecycle phase and pending outbound texts guarded under one short lock.
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub phase: Phase,
     pub texts: VecDeque<String>,
     pub bytes: usize,
+    /// Optional final frame submitted via `stop`, sent only during `close()` after regular texts.
+    pub final_text: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     #[default]
     Connecting,
-    /// Captured audio is buffered only now: before, nothing could send it, and after, nothing will.
+    /// Captured audio is buffered only in this phase.
     Open,
-    /// `stop` was called or the bug's CLOSE ran: no more texts are accepted, the task flushes what is queued.
+    /// `stop` was called or CLOSE ran; no new texts are accepted and no more capture is drained.
     Closing,
     Ended,
 }
 
 impl State {
-    /// The handshake completed; false when a `stop` came during it.
+    /// Marks the handshake complete; returns `false` if `stop` arrived during the handshake.
     pub fn open(&mut self) -> bool {
         match self.phase {
             Phase::Connecting => {
@@ -258,7 +539,7 @@ impl State {
                 true
             }
             Phase::Closing => false,
-            // the task is the only one to open or end a fork, and it opens it once, before ending it
+            // Only the socket task opens or ends a fork, and it opens it once before ending it.
             Phase::Open | Phase::Ended => unreachable!("opening a fork that is {:?}", self.phase),
         }
     }
@@ -270,14 +551,27 @@ impl State {
     }
 
     fn push(&mut self, text: String) -> Result<(), TextError> {
+        self.check_limits(&text)?;
+        self.bytes += text.len();
+        self.texts.push_back(text);
+        Ok(())
+    }
+
+    fn set_final_text(&mut self, text: String) -> Result<(), TextError> {
+        self.check_limits(&text)?;
+        self.final_text = Some(text);
+        Ok(())
+    }
+
+    fn check_limits(&self, text: &str) -> Result<(), TextError> {
         if text.len() > MAX_TEXT_LEN {
             return Err(TextError::TooLong);
         }
-        if self.texts.len() >= MAX_QUEUED_TEXTS || self.bytes + text.len() > MAX_QUEUED_TEXT_BYTES {
+        let queued = self.texts.len() + usize::from(self.final_text.is_some());
+        let queued_bytes = self.bytes + self.final_text.as_ref().map_or(0, String::len);
+        if queued >= MAX_QUEUED_TEXTS || queued_bytes + text.len() > MAX_QUEUED_TEXT_BYTES {
             return Err(TextError::QueueFull);
         }
-        self.bytes += text.len();
-        self.texts.push_back(text);
         Ok(())
     }
 
@@ -286,233 +580,48 @@ impl State {
         self.bytes -= text.len();
         Some(text)
     }
-}
 
-#[derive(Debug)]
-pub struct Fork;
-
-impl Fork {
-    /// Spawns the socket task on `runtime`; `metadata` is the first text frame once connected. Fails
-    /// only when it is longer than [`MAX_TEXT_LEN`].
-    pub fn start(
-        config: Config,
-        metadata: Option<String>,
-        host: Arc<dyn Host>,
-        events: &EventQueue,
-        resamplers: Resamplers,
-        runtime: &Handle,
-    ) -> Result<(MediaSide, ForkHandle), TextError> {
-        let mut state = State::default();
-        if let Some(metadata) = metadata {
-            state.push(metadata)?;
-        }
-        let shared = Arc::new(Shared {
-            id: config.id.clone(),
-            state: Mutex::new(state),
-            wake: Notify::new(),
-            bug_closed: CancellationToken::new(),
-            events: events.clone(),
-            playout: config.playout_rate.map(|_| Playout::default()),
-            #[cfg(feature = "test-hooks")]
-            inject: Inject::default(),
-        });
-        let inbound = config.playout_rate.map(|rate| socket::Inbound {
-            prebuffer: Prebuffer::new(rate, config.codec_rate),
-            resampler: resamplers.playout,
-        });
-        // playback attaches no read or write stream, so nothing could fill a capture buffer
-        let capacity = config.capture.map_or(0, |c| {
-            c.rate.hz() as usize * c.channels() * CAPTURE_BUFFER_SECS
-        });
-        let (producer, consumer) = RingBuffer::new(capacity);
-        let task = runtime.spawn(socket::run(
-            config,
-            shared.clone(),
-            host.clone(),
-            consumer,
-            inbound,
-        ));
-        runtime.spawn(supervise(task, shared.clone(), host));
-        let media = MediaSide {
-            shared: shared.clone(),
-            runtime: runtime.clone(),
-            capture: producer,
-            resampler: resamplers.capture,
-            resampled: Vec::new(),
-            overrun_notified: false,
-        };
-        Ok((media, ForkHandle { shared }))
+    pub fn take_final_text(&mut self) -> Option<String> {
+        self.final_text.take()
     }
 }
 
-/// A panic in the socket task ends that fork only (D4): logged at CRIT, `error` fired, bug removed.
-async fn supervise(task: JoinHandle<()>, shared: Arc<Shared>, host: Arc<dyn Host>) {
-    // the other way a task ends early is the runtime shutting down at unload
+/// Contains a socket task panic to this fork: marks it ended, logs at CRIT, fires `error`, and
+/// asks the host to remove the bug on a blocking thread.
+async fn supervise(
+    task: JoinHandle<()>,
+    shared: Arc<Shared>,
+    host: Arc<dyn Host>,
+    runtime: Handle,
+) {
+    // The other way a task ends with an Err is cancellation during runtime shutdown at unload.
     let Err(e) = task.await else { return };
     if !e.is_panic() {
         return;
     }
+    shared.state.lock().phase = Phase::Ended;
     let message = panic_message(e.into_panic());
-    let id = &shared.id;
+    let id = shared.id.clone();
     error!(target: "crit", session = %id.session, "{id}: socket task panicked: {message}");
     shared.fire(panic_event(&message)).await;
     if !shared.bug_closed.is_cancelled() {
-        host.end(id);
+        let _ = runtime.spawn_blocking(move || host.end(&id)).await;
     }
 }
 
-pub fn panic_message(payload: Box<dyn Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(s) => *s,
-        Err(payload) => payload
-            .downcast_ref::<&str>()
-            .map_or("(non-string panic payload)".to_string(), |s| s.to_string()),
+/// Queues a media-thread event on a spawned task so the media thread never blocks on queue space.
+fn fire_soon(shared: &Arc<Shared>, runtime: &Handle, event: Event) {
+    if shared.bug_closed.is_cancelled() {
+        return;
     }
+    let shared = shared.clone();
+    runtime.spawn(async move { shared.events.fire(shared.id.clone(), event).await });
 }
 
 fn panic_event(message: &str) -> Event {
     Event::Error(Some(
         json!({ "reason": format!("panic: {message}") }).to_string(),
     ))
-}
-
-/// The media thread's side of a fork; never blocks.
-pub struct MediaSide {
-    shared: Arc<Shared>,
-    runtime: Handle,
-    capture: Producer<i16>,
-    resampler: Option<Box<dyn Resample>>,
-    resampled: Vec<i16>,
-    overrun_notified: bool,
-}
-
-impl fmt::Debug for MediaSide {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MediaSide")
-            .field("id", &self.shared.id)
-            .finish_non_exhaustive()
-    }
-}
-
-impl MediaSide {
-    /// A captured frame at the codec rate, interleaved for stereo.
-    pub fn on_read(&mut self, samples: &[i16]) {
-        #[cfg(feature = "test-hooks")]
-        if self.shared.inject.media.swap(false, Ordering::AcqRel) {
-            panic!("injected in the media callback");
-        }
-        if self.shared.state.lock().phase != Phase::Open {
-            return;
-        }
-        let samples = match &mut self.resampler {
-            Some(resampler) => {
-                self.resampled.clear();
-                resampler.process(samples, &mut self.resampled);
-                &self.resampled[..]
-            }
-            None => samples,
-        };
-        // whole frames only: a partial one would shift the stereo channels
-        match self.capture.write_chunk_uninit(samples.len()) {
-            Ok(chunk) => {
-                chunk.fill_from_iter(samples.iter().copied());
-                self.shared.wake.notify_one();
-            }
-            Err(_) => self.overrun(),
-        }
-    }
-
-    fn overrun(&mut self) {
-        if self.overrun_notified {
-            return;
-        }
-        self.overrun_notified = true;
-        error!(session = %self.shared.id.session, "{}: capture buffer full, dropping frames", self.shared.id);
-        self.fire_soon(Event::BufferOverrun);
-    }
-
-    /// After a panic in the media callback, which then has FreeSWITCH remove the bug: fires `error`.
-    pub fn panicked(&self, message: &str) {
-        self.fire_soon(panic_event(message));
-    }
-
-    /// The media thread must not wait for room in the queue, so a task does. It queues the event
-    /// even when the bug's CLOSE comes meanwhile, as the event happened before; a panic's CLOSE follows at once.
-    fn fire_soon(&self, event: Event) {
-        if self.shared.bug_closed.is_cancelled() {
-            return;
-        }
-        let shared = self.shared.clone();
-        self.runtime
-            .spawn(async move { shared.events.fire(shared.id.clone(), event).await });
-    }
-
-    /// Mixes server audio into a frame going to the caller; returns whether it changed the frame.
-    /// Only with playout, whose write-replace bug is the only caller.
-    pub fn on_write_replace(&mut self, frame: &mut [i16]) -> bool {
-        let playout = self
-            .shared
-            .playout
-            .as_ref()
-            .expect("write-replace without playout");
-        playout.mix_into(frame)
-    }
-
-    /// The bug's CLOSE: the task sends what is queued, closes the socket and ends.
-    pub fn on_close(self) {}
-}
-
-// a media side dropped any other way (a start that lost a race, a panic in the bug's CLOSE) must not leave its task running
-impl Drop for MediaSide {
-    fn drop(&mut self) {
-        self.shared.state.lock().begin_closing();
-        self.shared.bug_closed.cancel();
-    }
-}
-
-/// Control of a fork from API calls; cloneable, usable from any thread.
-#[derive(Debug, Clone)]
-pub struct ForkHandle {
-    shared: Arc<Shared>,
-}
-
-impl ForkHandle {
-    #[cfg(feature = "test-hooks")]
-    pub fn inject_panic(&self, place: PanicIn) {
-        let flag = match place {
-            PanicIn::Media => &self.shared.inject.media,
-            PanicIn::Task => &self.shared.inject.task,
-        };
-        flag.store(true, Ordering::Release);
-        self.shared.wake.notify_one();
-    }
-
-    /// Queues one text frame; texts sent before the connection is open go out right after the metadata.
-    pub fn send_text(&self, text: String) -> Result<(), TextError> {
-        let mut state = self.shared.state.lock();
-        if matches!(state.phase, Phase::Closing | Phase::Ended) {
-            return Err(TextError::NotOpen);
-        }
-        state.push(text)?;
-        drop(state);
-        self.shared.wake.notify_one();
-        Ok(())
-    }
-
-    /// Accepts no more texts; `text` is the last frame before the close, if the connection is open.
-    /// The fork ends when the host removes the bug (its CLOSE).
-    pub fn stop(&self, text: Option<String>) {
-        let mut state = self.shared.state.lock();
-        if let Some(text) = text.filter(|_| state.phase == Phase::Open) {
-            // the connection closes right after; a final text over the limits is dropped like one sent too late
-            if let Err(e) = state.push(text) {
-                warn!(session = %self.shared.id.session, "{}: final text not sent: {e}", self.shared.id);
-            }
-        }
-        state.begin_closing();
-        drop(state);
-        self.shared.wake.notify_one();
-    }
 }
 
 #[cfg(test)]

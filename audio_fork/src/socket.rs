@@ -1,17 +1,23 @@
-//! The socket task of one fork: connect, send the metadata, queued texts and capture audio,
-//! receive, and close the WebSocket at the bug's CLOSE.
+//! Socket task for one fork: connects, sends metadata, queued texts, and capture audio, dispatches
+//! inbound server messages, and flushes final texts on the bug's CLOSE.
 
+use std::fmt;
+use std::future::poll_fn;
+use std::io;
+use std::mem;
+use std::pin::Pin;
+use std::sync::Arc;
 #[cfg(feature = "test-hooks")]
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use rtrb::Consumer;
 use rustls::{ClientConfig, RootCertStore};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio::select;
+use tokio::sync::OnceCell;
 use tokio::time;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -25,8 +31,8 @@ use crate::fork::{Config, Event, Host, MAX_TEXT_LEN, Phase, Resample, Shared};
 use crate::playout::Prebuffer;
 
 const SUBPROTOCOL: &str = "audio.drachtio.org";
-/// As the C module: a half-open connection, which a playback fork never writes to, is noticed after
-/// 55 s without traffic and 4 unanswered probes 5 s apart.
+/// Detects half-open connections (including playback forks that never write) after 55 s without
+/// traffic and 4 unanswered probes 5 s apart.
 const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
     .with_time(Duration::from_secs(55))
     .with_interval(Duration::from_secs(5))
@@ -34,33 +40,43 @@ const KEEPALIVE: TcpKeepalive = TcpKeepalive::new()
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Why the open connection ended.
+/// Reason an open WebSocket loop terminated.
 #[derive(Debug)]
 enum End {
-    /// The bug's CLOSE ran: we close the WebSocket.
+    /// The bug's CLOSE ran and the client should close the WebSocket.
     BugClosed,
     /// The server closed or the connection broke.
     Dropped(String),
 }
 
-/// The task's half of playout: inbound audio is collected, resampled to the codec rate and handed to [`Shared::playout`].
-pub(crate) struct Inbound {
+/// Task-local playout pipeline that collects, resamples, and hands inbound audio to `Shared`.
+pub struct Inbound {
     pub prebuffer: Prebuffer,
     pub resampler: Option<Box<dyn Resample>>,
 }
 
-pub(crate) async fn run(
+impl fmt::Debug for Inbound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inbound")
+            .field("prebuffer", &self.prebuffer)
+            .field("resampler", &self.resampler.is_some())
+            .finish()
+    }
+}
+
+/// Runs the full connection lifecycle for one fork until CLOSE or connection loss.
+pub async fn run(
     config: Config,
     shared: Arc<Shared>,
     host: Arc<dyn Host>,
-    mut capture: Consumer<i16>,
+    mut capture: Option<Consumer<i16>>,
     mut inbound: Option<Inbound>,
 ) {
     let id = &shared.id;
     let connected = select! {
         biased;
         _ = shared.bug_closed.cancelled() => {
-            // hung up or stopped while connecting: the connection attempt is dropped, nothing is sent
+            // Hung up or stopped while connecting: drop the attempt and send nothing.
             debug!(session = %id.session, "{id}: closed while connecting");
             shared.state.lock().phase = Phase::Ended;
             return;
@@ -73,7 +89,7 @@ pub(crate) async fn run(
         Err(_) => return connect_failed(&shared, "connect timed out".to_string()).await,
     };
     if shared.bug_closed.is_cancelled() || !shared.state.lock().open() {
-        // stopped or closed during the handshake: nothing is sent, not even the queued texts
+        // Stopped or closed during the handshake: send nothing, not even metadata.
         debug!(session = %id.session, "{id}: stopped while connecting");
         shared.state.lock().phase = Phase::Ended;
         let _ = time::timeout(config.timeouts.close, socket.close(None)).await;
@@ -116,8 +132,8 @@ async fn connect(url: &WsUrl) -> Result<Socket, tungstenite::Error> {
     let tcp = TcpStream::connect(url.address()).await?;
     tcp.set_nodelay(true)?;
     SockRef::from(&tcp).set_tcp_keepalive(&KEEPALIVE)?;
-    // the roots are only read for the first wss:// fork, never for ws://
-    let tls = url.tls().then(tls);
+    // Load the system roots only for the first wss:// fork, never for ws://.
+    let tls = if url.tls() { Some(tls().await?) } else { None };
     let (socket, _) =
         tokio_tungstenite::client_async_tls_with_config(request, tcp, Some(config), tls).await?;
     Ok(socket)
@@ -125,56 +141,75 @@ async fn connect(url: &WsUrl) -> Result<Socket, tungstenite::Error> {
 
 /// One TLS configuration for all `wss://` forks: the system's roots are read once, at the first
 /// connect, instead of from disk on a runtime thread for every one.
-fn tls() -> Connector {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    let config = CONFIG.get_or_init(|| {
-        let native = rustls_native_certs::load_native_certs();
-        for e in &native.errors {
-            warn!("loading the system's root certificates: {e}");
-        }
-        let mut roots = RootCertStore::empty();
-        roots.add_parsable_certificates(native.certs);
-        Arc::new(
-            ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    });
-    Connector::Rustls(config.clone())
+async fn tls() -> Result<Connector, tungstenite::Error> {
+    static CONFIG: OnceCell<Arc<ClientConfig>> = OnceCell::const_new();
+    let config = CONFIG
+        .get_or_try_init(|| async {
+            tokio::task::spawn_blocking(load_tls_config)
+                .await
+                .map_err(|e| io::Error::other(format!("loading root certificates failed: {e}")))?
+        })
+        .await
+        .map_err(tungstenite::Error::Io)?;
+    Ok(Connector::Rustls(config.clone()))
+}
+
+fn load_tls_config() -> io::Result<Arc<ClientConfig>> {
+    let native = rustls_native_certs::load_native_certs();
+    for e in &native.errors {
+        warn!("loading the system's root certificates: {e}");
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(native.certs);
+    if roots.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no native root CA certificates found",
+        ));
+    }
+    Ok(Arc::new(
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
 }
 
 async fn connect_failed(shared: &Shared, reason: String) {
     let id = &shared.id;
-    shared.state.lock().phase = Phase::Ended;
+    let was_closing = mem::replace(&mut shared.state.lock().phase, Phase::Ended) == Phase::Closing;
+    if was_closing {
+        debug!(session = %id.session, "{id}: connect failed after stop: {reason}");
+        return;
+    }
     info!(session = %id.session, "{id}: connection failed: {reason}");
     shared.fire(Event::ConnectFailed { reason }).await;
 }
 
-/// Sends texts (in order, before any audio queued after them) and capture audio until the bug's CLOSE or the connection ends.
+/// Sends queued texts and capture audio while open, and dispatches inbound messages until CLOSE
+/// or connection loss.
 async fn stream(
     socket: &mut Socket,
     shared: &Shared,
     host: &dyn Host,
-    capture: &mut Consumer<i16>,
+    capture: &mut Option<Consumer<i16>>,
     inbound: &mut Option<Inbound>,
 ) -> End {
     loop {
-        loop {
-            let Some(text) = shared.state.lock().pop() else {
-                break;
-            };
-            if let Err(end) = send(socket, shared, Message::text(text)).await {
-                return end;
-            }
+        if let Err(end) = drain_texts(socket, shared).await {
+            return end;
         }
-        let available = capture.slots();
-        if available > 0 {
-            let chunk = capture.read_chunk(available).unwrap();
-            let (a, b) = chunk.as_slices();
-            let bytes: Vec<u8> = a.iter().chain(b).flat_map(|s| s.to_le_bytes()).collect();
-            chunk.commit_all();
-            if let Err(end) = send(socket, shared, Message::binary(bytes)).await {
-                return end;
+        if let Some(capture) = capture
+            && shared.state.lock().phase == Phase::Open
+        {
+            let available = capture.slots();
+            if available > 0 {
+                let chunk = capture.read_chunk(available).unwrap();
+                let (a, b) = chunk.as_slices();
+                let bytes: Vec<u8> = a.iter().chain(b).flat_map(|s| s.to_le_bytes()).collect();
+                chunk.commit_all();
+                if let Err(end) = send_message(socket, shared, Message::binary(bytes)).await {
+                    return end;
+                }
             }
         }
         select! {
@@ -196,13 +231,47 @@ async fn stream(
     }
 }
 
-/// A send that gives up at the bug's CLOSE, so a stalled server cannot keep the fork alive.
-async fn send(socket: &mut Socket, shared: &Shared, message: Message) -> Result<(), End> {
-    // the send first: a text already taken off the queue must not be lost to the bug's CLOSE
-    // coming meanwhile; the token only ends a send that stalls
+/// Drains queued texts without losing any text if CLOSE arrives while the sink is not ready.
+async fn drain_texts(socket: &mut Socket, shared: &Shared) -> Result<(), End> {
+    while !shared.state.lock().texts.is_empty() {
+        // Wait until the sink is ready before popping so cancelling cannot drop a popped text.
+        wait_ready(socket, shared).await?;
+        let Some(text) = shared.state.lock().pop() else {
+            break;
+        };
+        // `start_send` is synchronous and buffers the frame inside tungstenite, so `close()` will
+        // finish flushing it even if the flush below is interrupted by CLOSE.
+        Pin::new(&mut *socket)
+            .start_send(Message::text(text))
+            .map_err(|e| End::Dropped(e.to_string()))?;
+        flush(socket, shared).await?;
+    }
+    Ok(())
+}
+
+/// Sends a non-queued message (capture audio), giving up at CLOSE if the peer stalls.
+async fn send_message(socket: &mut Socket, shared: &Shared, message: Message) -> Result<(), End> {
+    wait_ready(socket, shared).await?;
+    Pin::new(&mut *socket)
+        .start_send(message)
+        .map_err(|e| End::Dropped(e.to_string()))?;
+    flush(socket, shared).await
+}
+
+async fn wait_ready(socket: &mut Socket, shared: &Shared) -> Result<(), End> {
     select! {
         biased;
-        sent = socket.send(message) => sent.map_err(|e| End::Dropped(e.to_string())),
+        ready = poll_fn(|cx| Pin::new(&mut *socket).poll_ready(cx)) => {
+            ready.map_err(|e| End::Dropped(e.to_string()))
+        }
+        _ = shared.bug_closed.cancelled() => Err(End::BugClosed),
+    }
+}
+
+async fn flush(socket: &mut Socket, shared: &Shared) -> Result<(), End> {
+    select! {
+        biased;
+        flushed = socket.flush() => flushed.map_err(|e| End::Dropped(e.to_string())),
         _ = shared.bug_closed.cancelled() => Err(End::BugClosed),
     }
 }
@@ -218,12 +287,15 @@ async fn receive(
         Message::Text(text) => match parse(&text) {
             Request::Fire(event) => shared.fire(event).await,
             Request::KillAudio => {
-                shared.fire(Event::KillAudio).await;
-                host.break_playback(&id.session);
+                if shared.bug_closed.is_cancelled() {
+                    return;
+                }
                 if let (Some(inbound), Some(playout)) = (inbound, &shared.playout) {
                     inbound.prebuffer.reset();
                     playout.clear();
                 }
+                host.break_playback(&id.session);
+                shared.fire(Event::KillAudio).await;
             }
             Request::Ignored(why) => {
                 info!(session = %id.session, "{id}: ignoring message: {why}")
@@ -246,12 +318,12 @@ async fn receive(
                 debug!(session = %id.session, "{id}: ignoring {} bytes of audio without playout", bytes.len())
             }
         },
-        // pings are answered by tungstenite; close frames end the stream before they get here
+        // Pings are answered by tungstenite; close frames terminate the loop before reaching here.
         _ => {}
     }
 }
 
-/// What a server text message asks for.
+/// Action requested by an inbound server text message.
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Fire(Event),
@@ -259,7 +331,7 @@ enum Request {
     Ignored(String),
 }
 
-/// JSON with a `type`; one without counts as `json`, as in the C module.
+/// Parses a server text message as JSON with a `type` field. Messages without `type` count as `json`.
 fn parse(text: &str) -> Request {
     let Ok(message) = serde_json::from_str::<serde_json::Value>(text) else {
         return Request::Ignored("not JSON".to_string());
@@ -278,13 +350,19 @@ fn parse(text: &str) -> Request {
     }
 }
 
-/// After the bug's CLOSE: the texts still queued (a final `stop` text among them), then the close frame.
+/// After the bug's CLOSE: flushes any buffered frame, remaining queued texts, the optional final
+/// `stop` text, and then the WebSocket close frame.
 async fn close(socket: &mut Socket, shared: &Shared) -> Result<(), tungstenite::Error> {
+    socket.flush().await?;
     loop {
         let Some(text) = shared.state.lock().pop() else {
             break;
         };
         socket.send(Message::text(text)).await?;
+    }
+    let final_text = shared.state.lock().take_final_text();
+    if let Some(final_text) = final_text {
+        socket.send(Message::text(final_text)).await?;
     }
     socket.close(None).await
 }

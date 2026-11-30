@@ -4,7 +4,7 @@ mod common;
 
 use std::time::Duration;
 
-use audio_fork::fork::{Event, PanicIn, Timeouts};
+use audio_fork::fork::{Event, PanicIn, TextError, Timeouts};
 use common::{FRAME, start};
 use test_server::Server;
 use tokio::time;
@@ -39,4 +39,26 @@ async fn task_panic_ends_that_fork_only() {
     assert!(two_host.ends.lock().unwrap().is_empty());
     one.on_close();
     two.on_close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_panic_rejects_further_texts_before_close() {
+    let mut server = Server::start().await;
+    let (media, handle, host) = start(&server.url("/"), None, Timeouts::default());
+    let _conn = server.accept().await;
+    host.wait_for(|e| *e == Event::Connect).await;
+
+    handle.inject_panic(PanicIn::Task);
+    host.wait_for(|e| matches!(e, Event::Error(_))).await;
+    for _ in 0..100 {
+        if !host.ends.lock().unwrap().is_empty() {
+            break;
+        }
+        time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        handle.send_text("after panic".to_string()),
+        Err(TextError::NotOpen)
+    );
+    media.on_close();
 }
