@@ -100,7 +100,7 @@ impl Session {
                 &mut bug,
             )
         };
-        (status == STATUS_SUCCESS).then(|| unsafe { MediaBug::from_raw(bug) })
+        (status == STATUS_SUCCESS).then(|| MediaBug::from_raw(bug))
     }
 
     /// Removes the bug (running CLOSE synchronously) if still attached; returns `false` if gone.

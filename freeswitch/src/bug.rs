@@ -28,9 +28,10 @@ pub struct MediaBug(*mut sys::switch_media_bug_t);
 unsafe impl Send for MediaBug {}
 
 impl MediaBug {
-    /// # Safety
-    /// `raw` must be a valid bug pointer returned by FreeSWITCH for a live session.
-    pub unsafe fn from_raw(raw: *mut sys::switch_media_bug_t) -> Self {
+    /// Wraps a raw FreeSWITCH media bug pointer as an opaque handle without dereferencing it.
+    ///
+    /// Each method that reads or mutates the bug enforces its own `unsafe` preconditions.
+    pub fn from_raw(raw: *mut sys::switch_media_bug_t) -> Self {
         MediaBug(raw)
     }
 
