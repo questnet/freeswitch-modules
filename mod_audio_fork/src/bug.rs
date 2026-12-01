@@ -18,7 +18,7 @@ use tracing::info;
 /// before returning so nothing leaks.
 pub fn attach(
     session: &Session,
-    id: ForkId,
+    id: &ForkId,
     serial: u64,
     direction: Direction,
     media: MediaSide,
@@ -135,6 +135,7 @@ fn on_panic(
 #[derive(Debug)]
 struct BugData {
     /// Capture state touched exclusively in `ABC_READ` while FreeSWITCH holds `bp->read_mutex`.
+    /// It is `None` in playback-only mode.
     capture: UnsafeCell<Option<CaptureSide>>,
     /// Thread-safe playout state touched via `&self` in `ABC_WRITE_REPLACE`. It is `None` without
     /// playout.

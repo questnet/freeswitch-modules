@@ -113,7 +113,7 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
         resamplers,
         &runtime,
     );
-    let Some(bug) = bug::attach(session, id.clone(), serial, start.direction, media) else {
+    let Some(bug) = bug::attach(session, &id, serial, start.direction, media) else {
         registry::unregister(&id, serial);
         return Err(format!("{id}: adding the media bug failed"));
     };
@@ -122,10 +122,10 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
             info!(session = %uuid, "{id}: {:?} at codec {codec_rate} Hz, {}", start.direction, start.url);
             Ok(())
         }
-        AttachOutcome::RemoveNow(reason) => {
+        AttachOutcome::RemoveNow => {
             // SAFETY: `bug` was just attached to `session` and is owned by its live pool.
             unsafe { session.remove_media_bug(bug) };
-            Err(format!("{id}: {reason}"))
+            Err(format!("{id}: the module is unloading"))
         }
     }
 }

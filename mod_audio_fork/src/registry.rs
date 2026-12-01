@@ -33,7 +33,7 @@ pub enum AttachOutcome {
     /// The bug is active and registered under its serial, or already closed during attach.
     Attached,
     /// Unload started while the media bug was being added. Remove the bug immediately.
-    RemoveNow(&'static str),
+    RemoveNow,
 }
 
 /// Initializes the module on FreeSWITCH load so `uuid_audio_fork` commands and custom events can
@@ -64,8 +64,7 @@ pub unsafe fn load(
         .expect("building the tokio runtime");
     let events = EventQueue::start(Arc::new(FsEvents), runtime.handle());
     *MODULE.lock() = Some(Module {
-        runtime: Some(runtime),
-        events: Some(events),
+        services: Some(Services { runtime, events }),
         forks: Forks::default(),
     });
     interface.add_api(c"uuid_audio_fork", c"audio_fork API", api::SYNTAX, api::api);
@@ -95,17 +94,15 @@ pub fn shutdown() -> Status {
     wait_for_closes();
     // Stop queued events and worker tasks before clearing `MODULE` so finishing supervisors never
     // observe an unloaded registry.
-    let (events, runtime) = {
-        let mut guard = MODULE.lock();
-        match guard.as_mut() {
-            Some(module) => (module.events.take(), module.runtime.take()),
-            None => (None, None),
-        }
-    };
+    let Services { runtime, events } = MODULE
+        .lock()
+        .as_mut()
+        .expect("module stays present until shutdown clears it")
+        .services
+        .take()
+        .expect("shutdown takes module services once");
     drop(events);
-    if let Some(runtime) = runtime {
-        runtime.shutdown_timeout(RUNTIME_SHUTDOWN_WAIT);
-    }
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_WAIT);
     *MODULE.lock() = None;
     for name in SUBCLASSES {
         freeswitch::free_subclass(name);
@@ -131,17 +128,12 @@ pub fn reserve(id: ForkId) -> Result<(u64, Handle, EventQueue), String> {
         return Err(format!("{id}: the module is not loaded"));
     };
     module.forks.ensure_can_start(&id)?;
-    let runtime = module
-        .runtime
+    let services = module
+        .services
         .as_ref()
-        .expect("loaded module holds a runtime")
-        .handle()
-        .clone();
-    let events = module
-        .events
-        .as_ref()
-        .expect("loaded module holds an event queue")
-        .clone();
+        .expect("non-unloading module holds live services");
+    let runtime = services.runtime.handle().clone();
+    let events = services.events.clone();
     let serial = module.forks.reserve(id);
     Ok((serial, runtime, events))
 }
@@ -159,7 +151,7 @@ pub fn attach(
 ) -> AttachOutcome {
     let mut guard = MODULE.lock();
     let Some(module) = guard.as_mut() else {
-        return AttachOutcome::RemoveNow("the module is unloading");
+        return AttachOutcome::RemoveNow;
     };
     match module.forks.attach(id, serial, handle, bug) {
         AttachDecision::Spawn => {
@@ -167,7 +159,7 @@ pub fn attach(
             AttachOutcome::Attached
         }
         AttachDecision::AlreadyClosed => AttachOutcome::Attached,
-        AttachDecision::RemoveNow(reason) => AttachOutcome::RemoveNow(reason),
+        AttachDecision::RemoveNow => AttachOutcome::RemoveNow,
     }
 }
 
@@ -205,13 +197,19 @@ pub fn unregister(id: &ForkId, serial: u64) {
     }
 }
 
+/// Live resources owned while the module is loaded so `MODULE` synchronizes lifecycle transitions.
 #[derive(Debug)]
 struct Module {
-    /// Taken out in `shutdown` so `shutdown_timeout` runs without holding `MODULE`.
-    runtime: Option<Runtime>,
-    /// Taken out in `shutdown` right before stopping the runtime so the queue thread exits.
-    events: Option<EventQueue>,
+    /// Live tokio runtime and event queue. They are `None` only while `shutdown` is stopping the
+    /// runtime without holding `MODULE`.
+    services: Option<Services>,
     forks: Forks,
+}
+
+#[derive(Debug)]
+struct Services {
+    runtime: Runtime,
+    events: EventQueue,
 }
 
 /// In-memory table of reserved and attached forks, kept independent of FreeSWITCH and Tokio for
@@ -248,7 +246,7 @@ enum AttachDecision {
     /// `ABC_CLOSE` already unregistered this fork during `add_media_bug`. Skip spawning.
     AlreadyClosed,
     /// Unload started while `add_media_bug` ran. Skip spawning and remove the bug immediately.
-    RemoveNow(&'static str),
+    RemoveNow,
 }
 
 impl Forks {
@@ -283,23 +281,22 @@ impl Forks {
         bug: MediaBug,
     ) -> AttachDecision {
         let Some(entry) = self.entries.get_mut(id).filter(|e| e.serial == serial) else {
-            // CLOSE already ran and unregistered this fork.
-            return if self.unloading {
-                AttachDecision::RemoveNow("the module is unloading")
-            } else {
-                AttachDecision::AlreadyClosed
-            };
+            // CLOSE already ran and unregistered this fork (pinned by
+            // `attach_after_immediate_close_skips_spawn`).
+            return AttachDecision::AlreadyClosed;
         };
         assert!(
             matches!(entry.state, EntryState::Starting),
             "attaching a fork that is not starting"
         );
-        entry.state = EntryState::Attached { handle, bug };
         if self.unloading {
-            AttachDecision::RemoveNow("the module is unloading")
-        } else {
-            AttachDecision::Spawn
+            // Keep the entry in `Starting` so `lookup` rejects it while `wait_for_closes` waits
+            // for `remove_media_bug` to run CLOSE (pinned by
+            // `attach_while_unloading_requests_removal_without_spawning`).
+            return AttachDecision::RemoveNow;
         }
+        entry.state = EntryState::Attached { handle, bug };
+        AttachDecision::Spawn
     }
 
     fn lookup(&self, id: &ForkId) -> Result<(ForkHandle, MediaBug), String> {
@@ -339,7 +336,8 @@ impl Forks {
     }
 
     /// Removes `(id, serial)` if present and returns whether the table just became empty during
-    /// unload so the caller can wake `wait_for_closes`.
+    /// unload so the caller can wake `wait_for_closes` (pinned by
+    /// `unregister_notifies_only_when_last_fork_closes_during_unload`).
     fn unregister(&mut self, id: &ForkId, serial: u64) -> bool {
         if self.entries.get(id).is_some_and(|e| e.serial == serial) {
             self.entries.remove(id);
@@ -352,12 +350,23 @@ impl Forks {
 fn wait_for_closes() {
     let deadline = Instant::now() + UNLOAD_WAIT;
     let mut guard = MODULE.lock();
-    while let Some(module) = guard.as_ref() {
-        if module.forks.entries.is_empty() {
+    loop {
+        let left = guard
+            .as_ref()
+            .expect("module stays present until shutdown clears it")
+            .forks
+            .entries
+            .len();
+        if left == 0 {
             return;
         }
         if CLOSED.wait_until(&mut guard, deadline).timed_out() {
-            let left = guard.as_ref().map_or(0, |m| m.forks.entries.len());
+            let left = guard
+                .as_ref()
+                .expect("module stays present until shutdown clears it")
+                .forks
+                .entries
+                .len();
             if left > 0 {
                 error!(target: "crit", "unloading with {left} forks still attached");
             }
@@ -386,8 +395,9 @@ mod tests {
         let bug = MediaBug::from_raw(ptr::dangling_mut());
         assert_eq!(
             forks.attach(&id, serial, handle, bug),
-            AttachDecision::RemoveNow("the module is unloading")
+            AttachDecision::RemoveNow
         );
+        assert!(forks.lookup(&id).is_err());
         assert!(forks.unregister(&id, serial));
     }
 
@@ -417,10 +427,11 @@ mod tests {
             bugname: "b".to_string(),
         };
         let s1 = forks.reserve(one.clone());
-        let s2 = forks.reserve(two.clone());
-        // Not unloading yet: draining does not wake unload.
+        // Unregistering the last fork before unload does not signal `CLOSED`.
         assert!(!forks.unregister(&one, s1));
+
         let s1 = forks.reserve(one.clone());
+        let s2 = forks.reserve(two.clone());
         forks.unloading = true;
         // One fork still left after removing `one`.
         assert!(!forks.unregister(&one, s1));
