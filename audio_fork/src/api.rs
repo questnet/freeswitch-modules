@@ -13,14 +13,14 @@ pub const DEFAULT_BUGNAME: &str = "audio_fork";
 /// Upper bound for capture and playout sample rates because the capture buffer grows with rate.
 pub const MAX_SAMPLE_RATE: u32 = 64000;
 
-/// A parsed `uuid_audio_fork` command targeting one FreeSWITCH session.
+/// Validated `uuid_audio_fork` command ready to dispatch against a FreeSWITCH session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub session: String,
     pub action: Action,
 }
 
-/// The subcommand to run on a session's audio fork.
+/// Operation selected by the subcommand token of `uuid_audio_fork`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Start(Start),
@@ -38,7 +38,7 @@ pub enum Action {
     },
 }
 
-/// Parameters for starting a new audio fork on a session.
+/// Validated configuration needed to open a WebSocket fork and attach its media bug.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Start {
     pub url: WsUrl,
@@ -83,7 +83,6 @@ impl Direction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capture {
     pub mix: Mix,
-    /// Target rate at which captured audio is sent to the server.
     pub rate: CaptureRate,
 }
 
@@ -146,7 +145,6 @@ impl WsUrl {
         &self.uri
     }
 
-    /// Returns whether this URL uses TLS (`wss://`).
     pub fn tls(&self) -> bool {
         self.tls
     }
@@ -192,7 +190,7 @@ impl fmt::Display for WsUrl {
     }
 }
 
-/// Error returned when `uuid_audio_fork` arguments cannot be parsed.
+/// Failure returned by [`parse`], split by whether the caller should reply with usage or `-ERR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     /// Malformed arguments, answered with the usage string.
@@ -210,7 +208,7 @@ impl fmt::Display for ParseError {
     }
 }
 
-/// Parses pre-split `uuid_audio_fork` argument tokens into a [`Command`].
+/// Validates pre-split `uuid_audio_fork` argument tokens and converts them into a [`Command`].
 pub fn parse(tokens: &[String]) -> Result<Command, ParseError> {
     let usage = |reason: &str| Err(ParseError::Usage(reason.to_string()));
     let [session, sub, args @ ..] = tokens else {
@@ -268,9 +266,7 @@ fn parse_start(args: &[String]) -> Result<Start, String> {
             if !name.is_empty() {
                 bugname = name.clone();
             }
-            if !meta.is_empty() {
-                metadata = Some(meta.clone());
-            }
+            metadata = (!meta.is_empty()).then(|| meta.clone());
             let rate = parse_rate(bidi_rate, 0)?;
             playback = enable == "playback";
             if (playback || enable == "true") && stream == "true" && rate != 0 {
@@ -279,7 +275,7 @@ fn parse_start(args: &[String]) -> Result<Start, String> {
         }
         [name, meta] | [name, meta, _] | [name, meta, _, _] => {
             bugname = name.clone();
-            metadata = Some(meta.clone()).filter(|m| !m.is_empty());
+            metadata = (!meta.is_empty()).then(|| meta.clone());
         }
         _ => return Err("too many arguments for start".to_string()),
     }
@@ -430,7 +426,7 @@ mod tests {
                 }
             } else if argc > 6 {
                 bugname = argv[5].clone();
-                metadata = Some(argv[6].clone()).filter(|m| !m.is_empty());
+                metadata = (!argv[6].is_empty()).then(|| argv[6].clone());
             } else if argc > 5 {
                 if json(&argv[5]) {
                     metadata = Some(argv[5].clone());

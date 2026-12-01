@@ -128,7 +128,8 @@ async fn connect(url: &WsUrl) -> Result<Socket, tungstenite::Error> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_TEXT_LEN))
         .max_frame_size(Some(MAX_TEXT_LEN));
-    // connected here rather than by tokio-tungstenite, which offers no way to set the keepalive
+    // Open the TCP socket explicitly so TCP keepalive can be configured before the WebSocket
+    // handshake.
     let tcp = TcpStream::connect(url.address()).await?;
     tcp.set_nodelay(true)?;
     SockRef::from(&tcp).set_tcp_keepalive(&KEEPALIVE)?;
@@ -139,8 +140,8 @@ async fn connect(url: &WsUrl) -> Result<Socket, tungstenite::Error> {
     Ok(socket)
 }
 
-/// One TLS configuration for all `wss://` forks: the system's roots are read once, at the first
-/// connect, instead of from disk on a runtime thread for every one.
+/// Returns the shared TLS connector, loading system root certificates once on a blocking thread
+/// during the first `wss://` connect.
 async fn tls() -> Result<Connector, tungstenite::Error> {
     static CONFIG: OnceCell<Arc<ClientConfig>> = OnceCell::const_new();
     let config = CONFIG

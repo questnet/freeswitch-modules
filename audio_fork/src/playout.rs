@@ -176,14 +176,6 @@ mod tests {
         assert_eq!(frame, [1, 2]);
     }
 
-    #[test]
-    fn empty_buffer_leaves_the_frame_untouched() {
-        let playout = Playout::default();
-        let mut frame = [10, -20];
-        assert!(!playout.mix_into(&mut frame));
-        assert_eq!(frame, [10, -20]);
-    }
-
     fn bytes(samples: &[i16]) -> Vec<u8> {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     }

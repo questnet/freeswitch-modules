@@ -24,7 +24,7 @@ async fn task_panic_ends_that_fork_only() {
         unreachable!()
     };
     assert!(body.contains("injected in the socket task"), "{body}");
-    // the supervisor ends the fork right after firing the error
+    // Wait for the supervisor's `end` call, which runs after `error` is queued.
     for _ in 0..100 {
         if !one_host.ends.lock().unwrap().is_empty() {
             break;
