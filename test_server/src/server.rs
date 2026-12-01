@@ -14,7 +14,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-/// Ephemeral loopback TCP listener that yields incoming connections before WebSocket upgrade.
+/// Loopback WebSocket server for scenario tests that must decide, per connection, when and whether
+/// the handshake completes.
 #[derive(Debug)]
 pub struct Server {
     addr: SocketAddr,
@@ -55,7 +56,8 @@ impl Server {
     }
 }
 
-/// An accepted TCP socket awaiting the test's decision to upgrade, delay, or refuse it.
+/// An accepted TCP connection that has not yet completed the WebSocket handshake. The test
+/// decides whether to accept, delay, or refuse it.
 #[derive(Debug)]
 pub struct Pending {
     stream: TcpStream,
@@ -115,7 +117,7 @@ impl Pending {
     pub fn refuse(self) {}
 }
 
-/// One WebSocket frame observed from the client, in receive order.
+/// One WebSocket frame received from the client, in the order it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     Text(String),
@@ -123,7 +125,8 @@ pub enum Frame {
     Close,
 }
 
-/// Live server-side handle for inspecting received client frames and driving server actions.
+/// Server side of one upgraded connection. Tests read the client's frames from it and tell it to
+/// send, close, drop, or stall.
 #[derive(Debug)]
 pub struct Conn {
     /// Selected `Sec-WebSocket-Protocol` header, or `None` if the client did not send one.

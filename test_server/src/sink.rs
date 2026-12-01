@@ -1,4 +1,5 @@
-//! High-throughput sink and real-time counter streamer servers for race and load tests.
+//! Servers for race and load tests that accept every connection without per-connection control,
+//! unlike [`crate::Server`].
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -12,7 +13,8 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-/// Accepts every connection after an optional delay, discards all frames, and tracks open counts.
+/// Server for start, stop, and unload race tests. It accepts every connection after an optional
+/// delay, discards all frames, and counts connections so a test can check that none leak.
 #[derive(Debug, Clone)]
 pub struct Sink {
     addr: SocketAddr,
@@ -41,7 +43,7 @@ impl Sink {
         format!("ws://{}{path}", self.addr)
     }
 
-    /// Connections whose handshake completed and that the client has not closed yet.
+    /// Counts connections whose handshake completed and that the client has not closed yet.
     pub fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
     }
@@ -73,8 +75,9 @@ impl Sink {
     }
 }
 
-/// Accepts every connection, discards client frames, and streams a 20 ms real-time sample counter
-/// starting at 1 while recording when each request path began streaming.
+/// Server for playout load tests. It streams a real-time 16-bit sample counter starting at 1 in
+/// 20 ms frames, so a test can check playout for gaps, and records when each path started
+/// streaming to measure latency.
 #[derive(Debug, Clone)]
 pub struct Streamer {
     addr: SocketAddr,
@@ -101,7 +104,7 @@ impl Streamer {
         format!("ws://{}{path}", self.addr)
     }
 
-    /// Timestamp when the connection to `path` started streaming, or `None` if never connected.
+    /// Returns when the connection to `path` started streaming, or `None` if it never connected.
     pub fn started(&self, path: &str) -> Option<Instant> {
         self.started.lock().unwrap().get(path).copied()
     }
