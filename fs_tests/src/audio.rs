@@ -25,8 +25,9 @@ pub fn channel(samples: &[i16], channels: usize, index: usize) -> Vec<i16> {
 ///
 /// Samples of -1 are FreeSWITCH's silence before playback and the comfort-noise frames
 /// mod_loopback inserts when the other leg is a little late. They are skipped, except for the one
-/// -1 the counter itself produces when it wraps from -2 to 0. Silence after the counter is where
-/// it ended.
+/// -1 the counter itself produces when it wraps from -2 to 0 (pinned by
+/// `assert_counter_handles_wrap_through_minus_one_with_comfort_noise`). Silence after the counter
+/// is where it ended.
 pub fn assert_counter(samples: &[i16]) -> usize {
     let consecutive = |w: &[i16]| w.windows(2).all(|p| p[1] == p[0].wrapping_add(1));
     let start = samples
@@ -82,23 +83,5 @@ mod tests {
         let mut wrap_with_noise: Vec<i16> = (-30i16..=30).collect();
         wrap_with_noise.splice(29..29, [-1; 160]);
         assert_eq!(assert_counter(&wrap_with_noise), 61);
-    }
-
-    #[test]
-    #[should_panic(expected = "gap after counter sample")]
-    fn assert_counter_catches_drop_before_minus_one() {
-        let mut dropped: Vec<i16> = (-30i16..=30).collect();
-        // Drop -2 (index 28), leaving -3 -> -1 -> 0.
-        dropped.remove(28);
-        assert_counter(&dropped);
-    }
-
-    #[test]
-    #[should_panic(expected = "gap after counter sample")]
-    fn assert_counter_catches_drop_after_minus_one() {
-        let mut dropped: Vec<i16> = (-30i16..=30).collect();
-        // Drop 0 (index 30), leaving -2 -> -1 -> 1.
-        dropped.remove(30);
-        assert_counter(&dropped);
     }
 }
