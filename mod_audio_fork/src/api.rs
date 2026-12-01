@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
 use audio_fork::api::{self, Action, Mix, ParseError, Start};
-use audio_fork::fork::{Config, Fork, ForkId, MediaSide, Resample, Resamplers, Timeouts};
+use audio_fork::fork::{Config, Fork, ForkId, MediaSide, Metadata, Resample, Resamplers, Timeouts};
 use freeswitch::{
     SMBF_READ_STREAM, SMBF_STEREO, SMBF_WRITE_REPLACE, SMBF_WRITE_STREAM, STATUS_SUCCESS, Session,
     Status, Stream, sys,
@@ -79,6 +79,11 @@ fn run_api(cmd: Option<&CStr>) -> String {
 
 fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String> {
     let id = fork_id(uuid, start.bugname);
+    let metadata = start
+        .metadata
+        .map(Metadata::try_from)
+        .transpose()
+        .map_err(|e| format!("{id}: metadata: {e}"))?;
     registry::check_can_start(&id)?;
     if !session.pre_answer() {
         return Err(format!("{id}: channel cannot be pre-answered"));
@@ -107,20 +112,14 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
         codec_rate,
         timeouts: Timeouts::default(),
     };
-    let (media, handle) = match Fork::start(
+    let (media, handle) = Fork::start(
         config,
-        start.metadata,
+        metadata,
         Arc::new(ForkHost::new(serial)),
         &events,
         resamplers,
         &runtime,
-    ) {
-        Ok(started) => started,
-        Err(e) => {
-            registry::unregister(&id, serial);
-            return Err(format!("{id}: metadata: {e}"));
-        }
-    };
+    );
     if let Err(reason) = registry::set_handle(&id, serial, handle) {
         media.on_close();
         return Err(format!("{id}: {reason}"));

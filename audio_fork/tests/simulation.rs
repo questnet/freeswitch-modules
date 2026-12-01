@@ -481,8 +481,7 @@ async fn kill_audio_breaks_playback_and_clears_playout_before_firing_event() {
         &events,
         Resamplers::default(),
         &Handle::current(),
-    )
-    .unwrap();
+    );
     let conn = server.accept().await;
     host.wait_for("connect").await;
     conn.send_binary(le_bytes(1..=1280));

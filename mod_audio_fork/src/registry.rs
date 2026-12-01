@@ -502,8 +502,7 @@ mod tests {
             &events,
             Resamplers::default(),
             runtime.handle(),
-        )
-        .unwrap();
+        );
         (runtime, id, media, handle, rx)
     }
 

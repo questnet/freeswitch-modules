@@ -8,7 +8,7 @@ use std::time::Duration;
 use audio_fork::api::{Capture, CaptureRate, Direction, Mix, Playout};
 use audio_fork::events::{EventQueue, EventSink};
 use audio_fork::fork::{
-    Config, Event, Fork, ForkHandle, ForkId, Host, MediaSide, Resamplers, Timeouts,
+    Config, Event, Fork, ForkHandle, ForkId, Host, MediaSide, Metadata, Resamplers, Timeouts,
 };
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -107,14 +107,14 @@ pub fn start_direction(
         timeouts,
     };
     let events = EventQueue::start(host.clone(), &Handle::current());
+    let metadata = metadata.map(|m| Metadata::try_from(m.to_string()).unwrap());
     let (media, handle) = Fork::start(
         config,
-        metadata.map(str::to_string),
+        metadata,
         host.clone(),
         &events,
         Resamplers::default(),
         &Handle::current(),
-    )
-    .unwrap();
+    );
     (media, handle, host)
 }

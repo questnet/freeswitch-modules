@@ -160,7 +160,22 @@ impl Default for Timeouts {
     }
 }
 
-/// Error returned by [`Fork::start`] when initial metadata exceeds [`MAX_TEXT_LEN`].
+/// Initial text frame for [`Fork::start`], validated not to exceed [`MAX_TEXT_LEN`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Metadata(String);
+
+impl TryFrom<String> for Metadata {
+    type Error = MetadataTooLong;
+
+    fn try_from(text: String) -> Result<Self, MetadataTooLong> {
+        if text.len() > MAX_TEXT_LEN {
+            return Err(MetadataTooLong);
+        }
+        Ok(Metadata(text))
+    }
+}
+
+/// Error returned by [`Metadata::try_from`] when initial metadata exceeds [`MAX_TEXT_LEN`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetadataTooLong;
 
@@ -204,22 +219,19 @@ pub enum PanicIn {
 pub struct Fork;
 
 impl Fork {
-    /// Spawns the socket task on `runtime` with optional initial `metadata` as the first text
-    /// frame. Fails only when `metadata` exceeds [`MAX_TEXT_LEN`].
+    /// Spawns the socket task on `runtime`, queueing optional validated `metadata` as the first
+    /// text frame.
     pub fn start(
         config: Config,
-        metadata: Option<String>,
+        metadata: Option<Metadata>,
         host: Arc<dyn Host>,
         events: &EventQueue,
         resamplers: Resamplers,
         runtime: &Handle,
-    ) -> Result<(MediaSide, ForkHandle), MetadataTooLong> {
+    ) -> (MediaSide, ForkHandle) {
         assert!(config.codec_rate > 0, "codec rate must be positive");
         let mut state = State::default();
-        if let Some(metadata) = metadata {
-            if metadata.len() > MAX_TEXT_LEN {
-                return Err(MetadataTooLong);
-            }
+        if let Some(Metadata(metadata)) = metadata {
             state.bytes = metadata.len();
             state.texts.push_back(metadata);
         }
@@ -275,7 +287,7 @@ impl Fork {
                 runtime: runtime.clone(),
             },
         };
-        Ok((media, ForkHandle { shared }))
+        (media, ForkHandle { shared })
     }
 }
 
