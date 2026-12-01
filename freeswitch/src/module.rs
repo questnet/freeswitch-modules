@@ -14,7 +14,6 @@ pub use sys::switch_status_t::{
 /// Owner name used when reserving and freeing custom event subclasses; both calls must match.
 const SUBCLASS_OWNER: &CStr = c"mod_audio_fork";
 
-/// Signature of a FreeSWITCH loadable module API command handler.
 pub type ApiFunction = unsafe extern "C" fn(
     cmd: *const c_char,
     session: *mut sys::switch_core_session_t,
@@ -42,7 +41,8 @@ impl ModuleInterface {
         self.0
     }
 
-    /// Registers an API command on this module interface.
+    /// Registers an API command. The strings are `'static` because FreeSWITCH keeps the pointers
+    /// until the module unloads.
     pub fn add_api(
         &self,
         name: &'static CStr,

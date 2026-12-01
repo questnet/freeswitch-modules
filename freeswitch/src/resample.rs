@@ -27,14 +27,14 @@ impl Drop for Resampler {
 }
 
 impl Resampler {
-    /// Creates a resampler from `from_rate` to `to_rate` for `channels` interleaved channels.
+    /// Fails on zero rates or channels, and on upsampling by more than [`MAX_UPSAMPLE_RATIO`].
     pub fn new(from_rate: u32, to_rate: u32, channels: usize) -> Result<Self, String> {
         if from_rate == 0 || to_rate == 0 || channels == 0 {
             return Err(format!(
                 "invalid resampler parameters {from_rate} -> {to_rate} ({channels} ch)"
             ));
         }
-        if to_rate / from_rate > MAX_UPSAMPLE_RATIO {
+        if u64::from(to_rate) > u64::from(from_rate) * u64::from(MAX_UPSAMPLE_RATIO) {
             return Err(format!(
                 "unsupported upsample ratio {from_rate} -> {to_rate} (max {MAX_UPSAMPLE_RATIO}x)"
             ));
@@ -61,7 +61,6 @@ impl Resampler {
         Ok(Resampler { raw, channels })
     }
 
-    /// Resamples interleaved `input` samples and appends the result to `output`.
     pub fn process(&mut self, input: &[i16], output: &mut Vec<i16>) {
         let frames = (input.len() / self.channels) as u32;
         if frames == 0 {

@@ -14,7 +14,6 @@ pub use sys::switch_media_bug_flag_enum_t::{
     SMBF_READ_STREAM, SMBF_STEREO, SMBF_WRITE_REPLACE, SMBF_WRITE_STREAM,
 };
 
-/// Signature of a FreeSWITCH media bug callback function.
 pub type BugCallback = unsafe extern "C" fn(
     bug: *mut sys::switch_media_bug_t,
     user_data: *mut c_void,
@@ -40,8 +39,10 @@ impl MediaBug {
     }
 
     /// Reads all captured frames currently available at the codec rate (interleaved for stereo).
-    /// Must be called only from the bug's `ABC_READ` callback.
-    pub fn read_frames(&self, mut each: impl FnMut(&[i16])) {
+    ///
+    /// # Safety
+    /// Call only from this bug's `ABC_READ` callback, where FreeSWITCH holds the bug's read mutex.
+    pub unsafe fn read_frames(&self, mut each: impl FnMut(&[i16])) {
         // Double the byte capacity of `SWITCH_RECOMMENDED_BUFFER_SIZE`: `switch_core_media_bug_read`
         // checks `buflen` against single-channel packet bytes and writes `bytes * 2` for stereo.
         let mut buf = [0i16; sys::SWITCH_RECOMMENDED_BUFFER_SIZE as usize];
@@ -69,8 +70,12 @@ impl MediaBug {
     }
 
     /// Passes the outgoing mono write frame to `mix` and writes it back only when `mix` reports it
-    /// modified the frame. Must be called only from `ABC_WRITE_REPLACE`.
-    pub fn replace_write_frame(&self, mix: impl FnOnce(&mut [i16]) -> bool) {
+    /// modified the frame.
+    ///
+    /// # Safety
+    /// Call only from this bug's `ABC_WRITE_REPLACE` callback, the only time FreeSWITCH keeps its
+    /// write-replace frame valid.
+    pub unsafe fn replace_write_frame(&self, mix: impl FnOnce(&mut [i16]) -> bool) {
         unsafe {
             let frame = sys::switch_core_media_bug_get_write_replace_frame(self.0);
             if frame.is_null() || (*frame).data.is_null() || (*frame).samples == 0 {

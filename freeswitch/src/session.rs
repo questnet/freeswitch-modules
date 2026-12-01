@@ -104,7 +104,11 @@ impl Session {
     }
 
     /// Removes the bug (running CLOSE synchronously) if still attached; returns `false` if gone.
-    pub fn remove_media_bug(&self, bug: MediaBug) -> bool {
+    ///
+    /// # Safety
+    /// `bug` must have been attached to this session, because FreeSWITCH dereferences it before
+    /// checking that it belongs here.
+    pub unsafe fn remove_media_bug(&self, bug: MediaBug) -> bool {
         // Bugs are allocated from the session pool, so the pointer stays readable while locked.
         let mut raw = bug.as_ptr();
         unsafe { sys::switch_core_media_bug_remove(self.0, &mut raw) == STATUS_SUCCESS }

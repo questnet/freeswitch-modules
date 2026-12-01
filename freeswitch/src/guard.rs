@@ -29,7 +29,7 @@ pub fn guard_with<T>(what: &str, on_panic: impl FnOnce(&str) -> T, f: impl FnOnc
     }
 }
 
-/// Extracts a string message from a caught panic payload.
+/// Extracts the message of a caught panic, or a placeholder when the payload is not a string.
 pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()

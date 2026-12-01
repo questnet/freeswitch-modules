@@ -31,7 +31,8 @@ pub fn log(level: LogLevel, uuid: Option<&str>, file: &str, line: u32, msg: &str
     }
 }
 
-/// Truncates at an embedded NUL byte rather than failing when converting text for FreeSWITCH C APIs.
+/// Converts text for FreeSWITCH C APIs, truncating at the first NUL byte so logging and events
+/// never fail on untrusted text.
 pub fn c_string(s: &str) -> CString {
     let end = s.find('\0').unwrap_or(s.len());
     CString::new(&s[..end]).unwrap()
