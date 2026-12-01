@@ -26,7 +26,8 @@ pub struct BugData {
     pub serial: u64,
 }
 
-/// FreeSWITCH C media bug callback entry point wrapped in a panic barrier.
+/// Dispatches FreeSWITCH media bug callbacks behind a panic barrier that prunes only the panicking
+/// fork.
 pub unsafe extern "C" fn callback(
     bug: *mut sys::switch_media_bug_t,
     user_data: *mut c_void,
@@ -53,7 +54,8 @@ unsafe fn dispatch(
             let capture = unsafe { &mut *data.capture.get() }
                 .as_mut()
                 .expect("ABC_READ without capture");
-            unsafe { MediaBug::from_raw(bug) }.read_frames(|samples| capture.on_read(samples));
+            // SAFETY: FreeSWITCH passed `bug` to this `ABC_READ` callback.
+            unsafe { MediaBug::from_raw(bug).read_frames(|samples| capture.on_read(samples)) };
             TRUE
         }
         ABC_WRITE_REPLACE => {
@@ -62,8 +64,11 @@ unsafe fn dispatch(
                 .playout
                 .as_ref()
                 .expect("ABC_WRITE_REPLACE without playout");
-            unsafe { MediaBug::from_raw(bug) }
-                .replace_write_frame(|frame| playout.on_write_replace(frame));
+            // SAFETY: FreeSWITCH passed `bug` to this `ABC_WRITE_REPLACE` callback.
+            unsafe {
+                MediaBug::from_raw(bug)
+                    .replace_write_frame(|frame| playout.on_write_replace(frame));
+            }
             TRUE
         }
         ABC_CLOSE => {

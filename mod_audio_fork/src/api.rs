@@ -21,7 +21,8 @@ pub const SYNTAX: &CStr = c"<uuid> [start | stop | send_text] [ws-url] [mono | m
 const OK: &str = "+OK Success\n";
 const FAILED: &str = "-ERR Operation Failed\n";
 
-/// FreeSWITCH C entry point for `uuid_audio_fork`.
+/// Handles `uuid_audio_fork` invocations from FreeSWITCH behind a panic barrier so unwinding never
+/// crosses C FFI.
 pub unsafe extern "C" fn api(
     cmd: *const c_char,
     _session: *mut sys::switch_core_session_t,
@@ -98,8 +99,7 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
         },
     };
     let (runtime, events) = registry::runtime_and_events()?;
-    registry::check_can_start(&id)?;
-    let serial = registry::next_serial();
+    let serial = registry::reserve(id.clone())?;
     let config = Config {
         id: id.clone(),
         url: start.url.clone(),
@@ -107,17 +107,24 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
         codec_rate,
         timeouts: Timeouts::default(),
     };
-    let (media, handle) = Fork::start(
+    let (media, handle) = match Fork::start(
         config,
         start.metadata,
         Arc::new(ForkHost::new(serial)),
         &events,
         resamplers,
         &runtime,
-    )
-    .map_err(|e| format!("{id}: metadata: {e}"))?;
-
-    registry::register(id.clone(), serial, handle)?;
+    ) {
+        Ok(started) => started,
+        Err(e) => {
+            registry::unregister(&id, serial);
+            return Err(format!("{id}: metadata: {e}"));
+        }
+    };
+    if let Err(reason) = registry::set_handle(&id, serial, handle) {
+        media.on_close();
+        return Err(format!("{id}: {reason}"));
+    }
 
     let mut flags = match capture.map(|c| c.mix) {
         None => 0,
@@ -147,8 +154,9 @@ fn start_fork(session: &Session, uuid: &str, start: Start) -> Result<(), String>
                 Ok(())
             }
             AttachOutcome::RemoveNow(reason) => {
-                // Unload began or the socket task died before the bug handle was recorded.
-                session.remove_media_bug(bug);
+                // Unload began or the socket task requested teardown before attach completed.
+                // SAFETY: `bug` was just attached to `session` and is owned by its live pool.
+                unsafe { session.remove_media_bug(bug) };
                 Err(format!("{id}: {reason}"))
             }
         },
@@ -178,7 +186,8 @@ fn stop_fork(session: &Session, id: ForkId, text: Option<String>) -> Result<(), 
     info!(session = %id.session, "{id}: stop");
     handle.stop(text);
     // CLOSE acquires the registry lock, so no lock is held across `remove_media_bug`.
-    session.remove_media_bug(bug);
+    // SAFETY: `bug` was attached to `id.session`, which matches `session`.
+    unsafe { session.remove_media_bug(bug) };
     Ok(())
 }
 

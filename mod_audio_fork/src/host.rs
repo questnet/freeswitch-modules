@@ -1,26 +1,29 @@
-//! FreeSWITCH implementations of the core's [`Host`] and [`Resample`] ports.
+//! FreeSWITCH implementations of the core's [`EventSink`], [`Host`], and [`Resample`] ports.
 
+use audio_fork::events::EventSink;
 use audio_fork::fork::{Event, ForkId, Host, Resample};
 use freeswitch::{Resampler, Session};
 use tracing::debug;
 
 use crate::registry;
 
-/// Module-wide host used by the shared event queue to fire custom FreeSWITCH events.
+/// Module-wide event sink used by the shared event queue to fire custom FreeSWITCH events.
 #[derive(Debug)]
-pub struct FsHost;
+pub struct FsEvents;
 
-impl Host for FsHost {
+impl EventSink for FsEvents {
     fn fire(&self, fork: &ForkId, event: Event) {
-        fire_event(fork, event);
-    }
-
-    fn break_playback(&self, session: &str) {
-        break_session_playback(session);
-    }
-
-    fn end(&self, _fork: &ForkId) {
-        unreachable!("the shared event queue never ends forks")
+        // A hung-up session cannot be located and has nobody left to receive the event.
+        let Some(session) = Session::locate(&fork.session) else {
+            return;
+        };
+        let body = event.body();
+        debug!(session = %fork.session, "{fork}: firing {}", event.subclass().to_string_lossy());
+        session.fire_custom(
+            event.subclass(),
+            &[(c"Audio-Fork-Bugname", &fork.bugname)],
+            body.as_deref(),
+        );
     }
 }
 
@@ -37,12 +40,10 @@ impl ForkHost {
 }
 
 impl Host for ForkHost {
-    fn fire(&self, fork: &ForkId, event: Event) {
-        fire_event(fork, event);
-    }
-
     fn break_playback(&self, session: &str) {
-        break_session_playback(session);
+        if let Some(session) = Session::locate(session) {
+            session.set_break();
+        }
     }
 
     fn end(&self, fork: &ForkId) {
@@ -57,25 +58,5 @@ pub struct FsResampler(pub Resampler);
 impl Resample for FsResampler {
     fn process(&mut self, input: &[i16], output: &mut Vec<i16>) {
         self.0.process(input, output);
-    }
-}
-
-fn fire_event(fork: &ForkId, event: Event) {
-    // A hung-up session cannot be located and has nobody left to receive the event.
-    let Some(session) = Session::locate(&fork.session) else {
-        return;
-    };
-    let body = event.body();
-    debug!(session = %fork.session, "{fork}: firing {}", event.subclass().to_string_lossy());
-    session.fire_custom(
-        event.subclass(),
-        &[(c"Audio-Fork-Bugname", &fork.bugname)],
-        body.as_deref(),
-    );
-}
-
-fn break_session_playback(session: &str) {
-    if let Some(session) = Session::locate(session) {
-        session.set_break();
     }
 }

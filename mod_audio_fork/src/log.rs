@@ -9,7 +9,6 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::prelude::*;
 
-/// Installs the global `tracing` subscriber that forwards log events to FreeSWITCH.
 pub fn install() {
     // Ignore errors when reloaded without the shared library being unmapped in between.
     let _ =
@@ -24,7 +23,8 @@ impl<S: Subscriber> Layer<S> for FreeswitchLog {
         let mut line = Line::default();
         event.record(&mut line);
         let meta = event.metadata();
-        // `tracing` has no level above ERROR; target `"crit"` maps contained panics to LOG_CRIT.
+        // `tracing` has no level above ERROR. Callers use target `"crit"` for contained panics and
+        // unsafe unloads so they map to LOG_CRIT.
         let level = match *meta.level() {
             _ if meta.target() == "crit" => freeswitch::LOG_CRIT,
             Level::ERROR => freeswitch::LOG_ERROR,
