@@ -2,15 +2,13 @@
 //! registry.
 
 use std::collections::HashMap;
-use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use audio_fork::events::EventQueue;
-use audio_fork::fork::{ForkHandle, ForkId, SUBCLASSES};
+use audio_fork::fork::{ForkHandle, ForkId, PendingFork, SUBCLASSES};
 use freeswitch::{MediaBug, ModuleInterface, STATUS_SUCCESS, Session, Status, sys};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::runtime::{Handle, Runtime};
 use tracing::{error, info};
 
@@ -23,21 +21,18 @@ const UNLOAD_WAIT: Duration = Duration::from_secs(10);
 /// Maximum time `shutdown` waits for the tokio runtime to stop after all bugs are closed.
 const RUNTIME_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
-/// Module-wide multi-threaded tokio runtime; `None` while the module is unloaded.
-static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
-/// Shared event queue ensuring events from all forks fire in queue order; `None` while unloaded.
-static EVENTS: Mutex<Option<EventQueue>> = Mutex::new(None);
-/// Live fork table touched only on control commands, CLOSE, and unload; `None` while unloaded.
-static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
-/// Monotonic counter assigning a unique serial to each fork instance across bugname reuse.
-static SERIAL: AtomicU64 = AtomicU64::new(0);
+/// Live module state holding the runtime, event queue, and active fork table. It is `None` while
+/// the module is unloaded.
+static MODULE: Mutex<Option<Module>> = Mutex::new(None);
+/// Notified when `unregister` drains the last active fork during module unload.
+static CLOSED: Condvar = Condvar::new();
 
 /// Result of recording a newly attached media bug in the registry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachOutcome {
-    /// The bug is active and registered under its serial.
+    /// The bug is active and registered under its serial, or already closed during attach.
     Attached,
-    /// Unload started or the socket task already requested teardown during start; remove the bug.
+    /// Unload started while the media bug was being added. Remove the bug immediately.
     RemoveNow(&'static str),
 }
 
@@ -67,9 +62,12 @@ pub unsafe fn load(
         .enable_all()
         .build()
         .expect("building the tokio runtime");
-    *EVENTS.lock() = Some(EventQueue::start(Arc::new(FsEvents), runtime.handle()));
-    *RUNTIME.lock() = Some(runtime);
-    *REGISTRY.lock() = Some(Registry::default());
+    let events = EventQueue::start(Arc::new(FsEvents), runtime.handle());
+    *MODULE.lock() = Some(Module {
+        runtime: Some(runtime),
+        events: Some(events),
+        forks: Forks::default(),
+    });
     interface.add_api(c"uuid_audio_fork", c"audio_fork API", api::SYNTAX, api::api);
     info!("mod_audio_fork loaded");
     STATUS_SUCCESS
@@ -80,19 +78,12 @@ pub unsafe fn load(
 pub fn shutdown() -> Status {
     // FreeSWITCH must not call into this library after it is unmapped, so remove every bug first.
     let bugs: Vec<(ForkId, MediaBug)> = {
-        let mut guard = REGISTRY.lock();
-        let Some(registry) = guard.as_mut() else {
+        let mut guard = MODULE.lock();
+        let Some(module) = guard.as_mut() else {
             return STATUS_SUCCESS;
         };
-        registry.unloading = true;
-        registry
-            .forks
-            .iter()
-            .filter_map(|(id, e)| match e.state {
-                EntryState::Attached { bug, .. } => Some((id.clone(), bug)),
-                EntryState::Reserving { .. } | EntryState::Starting { .. } => None,
-            })
-            .collect()
+        module.forks.unloading = true;
+        module.forks.attached_bugs()
     };
     for (id, bug) in bugs {
         if let Some(session) = Session::locate(&id.session) {
@@ -102,13 +93,20 @@ pub fn shutdown() -> Status {
     }
     // Calls already hanging up cannot be located; FreeSWITCH closes their bugs shortly.
     wait_for_closes();
-    // Stop queued events and worker tasks before clearing the registry so finishing supervisors
-    // never observe an unloaded registry.
-    *EVENTS.lock() = None;
-    if let Some(runtime) = RUNTIME.lock().take() {
+    // Stop queued events and worker tasks before clearing `MODULE` so finishing supervisors never
+    // observe an unloaded registry.
+    let (events, runtime) = {
+        let mut guard = MODULE.lock();
+        match guard.as_mut() {
+            Some(module) => (module.events.take(), module.runtime.take()),
+            None => (None, None),
+        }
+    };
+    drop(events);
+    if let Some(runtime) = runtime {
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN_WAIT);
     }
-    *REGISTRY.lock() = None;
+    *MODULE.lock() = None;
     for name in SUBCLASSES {
         freeswitch::free_subclass(name);
     }
@@ -118,86 +116,78 @@ pub fn shutdown() -> Status {
 
 /// Checks that the module is loaded, not unloading, and has no active fork with `id`.
 pub fn check_can_start(id: &ForkId) -> Result<(), String> {
-    let guard = REGISTRY.lock();
-    let Some(registry) = guard.as_ref() else {
+    let guard = MODULE.lock();
+    let Some(module) = guard.as_ref() else {
         return Err(format!("{id}: the module is not loaded"));
     };
-    registry.ensure_can_start(id)
+    module.forks.ensure_can_start(id)
 }
 
-/// Clones handles to the live tokio runtime and shared event queue, failing if unloading.
-pub fn runtime_and_events() -> Result<(Handle, EventQueue), String> {
-    let runtime = RUNTIME
-        .lock()
+/// Reserves `id` under a fresh serial and clones the live runtime handle and event queue in one
+/// lock acquisition so `add_media_bug` cannot race duplicate starts or module unload.
+pub fn reserve(id: ForkId) -> Result<(u64, Handle, EventQueue), String> {
+    let mut guard = MODULE.lock();
+    let Some(module) = guard.as_mut() else {
+        return Err(format!("{id}: the module is not loaded"));
+    };
+    module.forks.ensure_can_start(&id)?;
+    let runtime = module
+        .runtime
         .as_ref()
-        .map(|rt| rt.handle().clone())
-        .ok_or_else(|| "the module is unloading".to_string())?;
-    let events = EVENTS
-        .lock()
-        .clone()
-        .ok_or_else(|| "the module is unloading".to_string())?;
-    Ok((runtime, events))
+        .expect("loaded module holds a runtime")
+        .handle()
+        .clone();
+    let events = module
+        .events
+        .as_ref()
+        .expect("loaded module holds an event queue")
+        .clone();
+    let serial = module.forks.reserve(id);
+    Ok((serial, runtime, events))
 }
 
-/// Reserves `id` under a fresh serial before `Fork::start` spawns its socket task so any early
-/// `end_fork` call or module unload always finds the entry.
-pub fn reserve(id: ForkId) -> Result<u64, String> {
-    let mut guard = REGISTRY.lock();
-    let Some(registry) = guard.as_mut() else {
-        return Err(format!("{id}: the module is not loaded"));
-    };
-    let serial = next_serial();
-    registry.reserve(id, serial)?;
-    Ok(serial)
-}
-
-/// Attaches the control handle to a reserved fork before `add_media_bug`, releasing the entry and
-/// returning an error if unload began or `end_fork` was already requested during `Fork::start`.
-pub fn set_handle(id: &ForkId, serial: u64, handle: ForkHandle) -> Result<(), &'static str> {
-    let mut guard = REGISTRY.lock();
-    let Some(registry) = guard.as_mut() else {
-        return Err("the module is unloading");
-    };
-    registry.set_handle(id, serial, handle)
-}
-
-/// Records `bug` once `add_media_bug` succeeds, or tells the caller to remove it immediately if
-/// unload began or `end_fork` was requested meanwhile.
-pub fn mark_attached(id: &ForkId, serial: u64, bug: MediaBug) -> AttachOutcome {
-    let mut guard = REGISTRY.lock();
-    let Some(registry) = guard.as_mut() else {
+/// Records `bug` and spawns `pending` under the module lock so unload cannot race ahead of spawn.
+///
+/// If unload began while `add_media_bug` was in flight, `pending` is dropped without spawning and
+/// `RemoveNow` tells the caller to remove `bug` immediately.
+pub fn attach(
+    id: &ForkId,
+    serial: u64,
+    handle: ForkHandle,
+    bug: MediaBug,
+    pending: PendingFork,
+) -> AttachOutcome {
+    let mut guard = MODULE.lock();
+    let Some(module) = guard.as_mut() else {
         return AttachOutcome::RemoveNow("the module is unloading");
     };
-    registry.mark_attached(id, serial, bug)
+    match module.forks.attach(id, serial, handle, bug) {
+        AttachDecision::Spawn => {
+            pending.spawn();
+            AttachOutcome::Attached
+        }
+        AttachDecision::AlreadyClosed => AttachOutcome::Attached,
+        AttachDecision::RemoveNow(reason) => AttachOutcome::RemoveNow(reason),
+    }
 }
 
-/// Returns the control handle and media bug for `stop`, failing until the bug is attached so
-/// `remove_media_bug` always receives a live handle.
-pub fn lookup_for_stop(id: &ForkId) -> Result<(ForkHandle, MediaBug), String> {
-    let guard = REGISTRY.lock();
-    let Some(registry) = guard.as_ref() else {
+/// Returns the control handle and media bug for an attached fork, failing if it does not exist or
+/// is still inside `add_media_bug`.
+pub fn lookup(id: &ForkId) -> Result<(ForkHandle, MediaBug), String> {
+    let guard = MODULE.lock();
+    let Some(module) = guard.as_ref() else {
         return Err(format!("{id}: the module is not loaded"));
     };
-    registry.lookup_for_stop(id)
-}
-
-/// Returns the control handle for `send_text` and test hooks, accepting forks that are still
-/// attaching once `Fork::start` has returned.
-pub fn lookup_handle(id: &ForkId) -> Result<ForkHandle, String> {
-    let guard = REGISTRY.lock();
-    let Some(registry) = guard.as_ref() else {
-        return Err(format!("{id}: the module is not loaded"));
-    };
-    registry.lookup_handle(id)
+    module.forks.lookup(id)
 }
 
 /// Removes the bug of the specific fork instance (`id`, `serial`) after its socket task panicked.
 pub fn end_fork(id: &ForkId, serial: u64) {
     let bug = {
-        let mut guard = REGISTRY.lock();
+        let guard = MODULE.lock();
         guard
-            .as_mut()
-            .and_then(|registry| registry.request_end(id, serial))
+            .as_ref()
+            .and_then(|module| module.forks.attached_bug(id, serial))
     };
     if let (Some(bug), Some(session)) = (bug, Session::locate(&id.session)) {
         // SAFETY: `bug` was attached to `id.session`, whose pool stays alive under `session`.
@@ -205,17 +195,32 @@ pub fn end_fork(id: &ForkId, serial: u64) {
     }
 }
 
-/// Removes the fork's registry entry at CLOSE or failed start unless a newer fork replaced it.
+/// Removes the fork's registry entry at CLOSE or failed bug attach unless a newer fork replaced it.
 pub fn unregister(id: &ForkId, serial: u64) {
-    let mut guard = REGISTRY.lock();
-    if let Some(registry) = guard.as_mut() {
-        registry.unregister(id, serial);
+    let mut guard = MODULE.lock();
+    if let Some(module) = guard.as_mut()
+        && module.forks.unregister(id, serial)
+    {
+        CLOSED.notify_all();
     }
 }
 
+#[derive(Debug)]
+struct Module {
+    /// Taken out in `shutdown` so `shutdown_timeout` runs without holding `MODULE`.
+    runtime: Option<Runtime>,
+    /// Taken out in `shutdown` right before stopping the runtime so the queue thread exits.
+    events: Option<EventQueue>,
+    forks: Forks,
+}
+
+/// In-memory table of reserved and attached forks, kept independent of FreeSWITCH and Tokio for
+/// direct unit testing.
 #[derive(Debug, Default)]
-struct Registry {
-    forks: HashMap<ForkId, Entry>,
+struct Forks {
+    entries: HashMap<ForkId, Entry>,
+    /// Monotonic serial generator distinguishing fork instances that reuse the same `ForkId`.
+    next_serial: u64,
     /// Set at unload so no new forks can register while remaining bugs drain.
     unloading: bool,
 }
@@ -229,254 +234,208 @@ struct Entry {
 /// Lifecycle of a fork entry from slot reservation through media bug attachment.
 #[derive(Debug)]
 enum EntryState {
-    /// Reserved before `Fork::start` spawns the socket task.
-    Reserving { end_requested: bool },
-    /// Socket task is running while `add_media_bug` is in flight.
-    Starting {
-        handle: ForkHandle,
-        end_requested: bool,
-    },
-    /// Media bug is attached to the channel.
+    /// Reserved while `add_media_bug` is in flight. No socket task has been spawned yet.
+    Starting,
+    /// Media bug is attached to the channel with its live control handle.
     Attached { handle: ForkHandle, bug: MediaBug },
 }
 
-impl Registry {
+/// Action [`attach`] must take after updating [`Forks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachDecision {
+    /// Entry transitioned to `Attached` while active. Spawn the prepared socket task now.
+    Spawn,
+    /// `ABC_CLOSE` already unregistered this fork during `add_media_bug`. Skip spawning.
+    AlreadyClosed,
+    /// Unload started while `add_media_bug` ran. Skip spawning and remove the bug immediately.
+    RemoveNow(&'static str),
+}
+
+impl Forks {
     fn ensure_can_start(&self, id: &ForkId) -> Result<(), String> {
         if self.unloading {
             return Err(format!("{id}: the module is unloading"));
         }
-        if self.forks.contains_key(id) {
+        if self.entries.contains_key(id) {
             return Err(format!("{id}: bug already attached"));
         }
         Ok(())
     }
 
-    fn reserve(&mut self, id: ForkId, serial: u64) -> Result<(), String> {
-        self.ensure_can_start(&id)?;
-        self.forks.insert(
+    fn reserve(&mut self, id: ForkId) -> u64 {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.entries.insert(
             id,
             Entry {
                 serial,
-                state: EntryState::Reserving {
-                    end_requested: false,
-                },
+                state: EntryState::Starting,
             },
         );
-        Ok(())
+        serial
     }
 
-    fn set_handle(
+    fn attach(
         &mut self,
         id: &ForkId,
         serial: u64,
         handle: ForkHandle,
-    ) -> Result<(), &'static str> {
-        let entry = self
-            .forks
-            .get_mut(id)
-            .filter(|e| e.serial == serial)
-            .expect("fork must remain reserved until set_handle");
-        let EntryState::Reserving { end_requested } = entry.state else {
-            unreachable!("setting handle on a fork that is not reserving");
-        };
-        if self.unloading {
-            self.forks.remove(id);
-            return Err("the module is unloading");
-        }
-        if end_requested {
-            self.forks.remove(id);
-            return Err("socket task ended during start");
-        }
-        entry.state = EntryState::Starting {
-            handle,
-            end_requested: false,
-        };
-        Ok(())
-    }
-
-    fn mark_attached(&mut self, id: &ForkId, serial: u64, bug: MediaBug) -> AttachOutcome {
-        let Some(entry) = self.forks.get_mut(id).filter(|e| e.serial == serial) else {
+        bug: MediaBug,
+    ) -> AttachDecision {
+        let Some(entry) = self.entries.get_mut(id).filter(|e| e.serial == serial) else {
             // CLOSE already ran and unregistered this fork.
             return if self.unloading {
-                AttachOutcome::RemoveNow("the module is unloading")
+                AttachDecision::RemoveNow("the module is unloading")
             } else {
-                AttachOutcome::Attached
+                AttachDecision::AlreadyClosed
             };
         };
-        let prev = mem::replace(
-            &mut entry.state,
-            EntryState::Reserving {
-                end_requested: false,
-            },
+        assert!(
+            matches!(entry.state, EntryState::Starting),
+            "attaching a fork that is not starting"
         );
-        let EntryState::Starting {
-            handle,
-            end_requested,
-        } = prev
-        else {
-            unreachable!("marking attached on a fork that is not starting");
-        };
         entry.state = EntryState::Attached { handle, bug };
         if self.unloading {
-            return AttachOutcome::RemoveNow("the module is unloading");
+            AttachDecision::RemoveNow("the module is unloading")
+        } else {
+            AttachDecision::Spawn
         }
-        if end_requested {
-            return AttachOutcome::RemoveNow("socket task ended during start");
-        }
-        AttachOutcome::Attached
     }
 
-    fn lookup_for_stop(&self, id: &ForkId) -> Result<(ForkHandle, MediaBug), String> {
+    fn lookup(&self, id: &ForkId) -> Result<(ForkHandle, MediaBug), String> {
         let entry = self
-            .forks
+            .entries
             .get(id)
             .ok_or_else(|| format!("{id}: no such fork"))?;
         match &entry.state {
             EntryState::Attached { handle, bug } => Ok((handle.clone(), *bug)),
-            EntryState::Reserving { .. } | EntryState::Starting { .. } => {
-                Err(format!("{id}: still starting"))
-            }
+            EntryState::Starting => Err(format!("{id}: still starting")),
         }
     }
 
-    fn lookup_handle(&self, id: &ForkId) -> Result<ForkHandle, String> {
-        let entry = self
-            .forks
+    fn attached_bug(&self, id: &ForkId, serial: u64) -> Option<MediaBug> {
+        match self
+            .entries
             .get(id)
-            .ok_or_else(|| format!("{id}: no such fork"))?;
-        match &entry.state {
-            EntryState::Starting { handle, .. } | EntryState::Attached { handle, .. } => {
-                Ok(handle.clone())
-            }
-            EntryState::Reserving { .. } => Err(format!("{id}: still starting")),
-        }
-    }
-
-    fn request_end(&mut self, id: &ForkId, serial: u64) -> Option<MediaBug> {
-        let entry = self.forks.get_mut(id).filter(|e| e.serial == serial)?;
-        match &mut entry.state {
-            EntryState::Attached { bug, .. } => Some(*bug),
-            EntryState::Reserving { end_requested }
-            | EntryState::Starting { end_requested, .. } => {
-                *end_requested = true;
-                None
+            .filter(|e| e.serial == serial)
+            .map(|e| &e.state)
+        {
+            Some(EntryState::Attached { bug, .. }) => Some(*bug),
+            None => None,
+            Some(EntryState::Starting) => {
+                unreachable!("end_fork called before the socket task was spawned")
             }
         }
     }
 
-    fn unregister(&mut self, id: &ForkId, serial: u64) {
-        if self.forks.get(id).is_some_and(|e| e.serial == serial) {
-            self.forks.remove(id);
-        }
+    fn attached_bugs(&self) -> Vec<(ForkId, MediaBug)> {
+        self.entries
+            .iter()
+            .filter_map(|(id, entry)| match entry.state {
+                EntryState::Attached { bug, .. } => Some((id.clone(), bug)),
+                EntryState::Starting => None,
+            })
+            .collect()
     }
-}
 
-/// Draws the serial for a new fork so callbacks of an older fork with the same id never touch it.
-fn next_serial() -> u64 {
-    SERIAL.fetch_add(1, Ordering::Relaxed)
+    /// Removes `(id, serial)` if present and returns whether the table just became empty during
+    /// unload so the caller can wake `wait_for_closes`.
+    fn unregister(&mut self, id: &ForkId, serial: u64) -> bool {
+        if self.entries.get(id).is_some_and(|e| e.serial == serial) {
+            self.entries.remove(id);
+            return self.unloading && self.entries.is_empty();
+        }
+        false
+    }
 }
 
 fn wait_for_closes() {
     let deadline = Instant::now() + UNLOAD_WAIT;
-    loop {
-        let left = REGISTRY.lock().as_ref().map_or(0, |r| r.forks.len());
-        if left == 0 {
+    let mut guard = MODULE.lock();
+    while let Some(module) = guard.as_ref() {
+        if module.forks.entries.is_empty() {
             return;
         }
-        if Instant::now() > deadline {
-            error!(target: "crit", "unloading with {left} forks still attached");
+        if CLOSED.wait_until(&mut guard, deadline).timed_out() {
+            let left = guard.as_ref().map_or(0, |m| m.forks.entries.len());
+            if left > 0 {
+                error!(target: "crit", "unloading with {left} forks still attached");
+            }
             return;
         }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::ptr;
-    use std::sync::mpsc;
 
     use audio_fork::api::{Capture, CaptureRate, Direction, Mix};
     use audio_fork::events::EventSink;
-    use audio_fork::fork::{Config, Event, Fork, Host, MediaSide, Resamplers, Timeouts};
+    use audio_fork::fork::{Config, Event, Fork, Host, Resamplers, Timeouts};
 
     use super::*;
 
     #[test]
-    fn fast_connect_failed_during_start_still_attaches() {
-        let (runtime, id, media, handle, rx) = start_test_fork("s-fast-fail");
-        let mut registry = Registry::default();
-        registry.reserve(id.clone(), 1).unwrap();
+    fn attach_while_unloading_requests_removal_without_spawning() {
+        let (_rt, id, handle) = prepared_handle("s-unload");
+        let mut forks = Forks::default();
+        let serial = forks.reserve(id.clone());
+        forks.unloading = true;
 
-        let event = rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("expected ConnectFailed event");
-        assert!(matches!(event, Event::ConnectFailed { .. }), "{event:?}");
-
-        registry
-            .set_handle(&id, 1, handle)
-            .expect("connect_failed should not abort set_handle");
-        let bug = unsafe { MediaBug::from_raw(ptr::dangling_mut()) };
+        let bug = MediaBug::from_raw(ptr::dangling_mut());
         assert_eq!(
-            registry.mark_attached(&id, 1, bug),
-            AttachOutcome::Attached,
-            "connect_failed should not remove the bug"
+            forks.attach(&id, serial, handle, bug),
+            AttachDecision::RemoveNow("the module is unloading")
         );
-        media.on_close();
-        registry.unregister(&id, 1);
-        drop(runtime);
+        assert!(forks.unregister(&id, serial));
     }
 
     #[test]
-    fn end_requested_during_reserve_aborts_before_attach() {
-        let (runtime, id, media, handle, _rx) = start_test_fork("s-end-reserve");
-        let mut registry = Registry::default();
-        registry.reserve(id.clone(), 1).unwrap();
-        assert_eq!(registry.request_end(&id, 1), None);
+    fn attach_after_immediate_close_skips_spawn() {
+        let (_rt, id, handle) = prepared_handle("s-closed");
+        let mut forks = Forks::default();
+        let serial = forks.reserve(id.clone());
+        assert!(!forks.unregister(&id, serial));
 
+        let bug = MediaBug::from_raw(ptr::dangling_mut());
         assert_eq!(
-            registry.set_handle(&id, 1, handle),
-            Err("socket task ended during start")
+            forks.attach(&id, serial, handle, bug),
+            AttachDecision::AlreadyClosed
         );
-        assert!(registry.forks.is_empty());
-        media.on_close();
-        drop(runtime);
     }
 
     #[test]
-    fn end_requested_while_starting_removes_bug_on_attach() {
-        let (runtime, id, media, handle, _rx) = start_test_fork("s-end-starting");
-        let mut registry = Registry::default();
-        registry.reserve(id.clone(), 1).unwrap();
-        registry.set_handle(&id, 1, handle).unwrap();
-        assert_eq!(registry.request_end(&id, 1), None);
-
-        let bug = unsafe { MediaBug::from_raw(ptr::dangling_mut()) };
-        assert_eq!(
-            registry.mark_attached(&id, 1, bug),
-            AttachOutcome::RemoveNow("socket task ended during start")
-        );
-        media.on_close();
-        registry.unregister(&id, 1);
-        drop(runtime);
+    fn unregister_notifies_only_when_last_fork_closes_during_unload() {
+        let mut forks = Forks::default();
+        let one = ForkId {
+            session: "s1".to_string(),
+            bugname: "b".to_string(),
+        };
+        let two = ForkId {
+            session: "s2".to_string(),
+            bugname: "b".to_string(),
+        };
+        let s1 = forks.reserve(one.clone());
+        let s2 = forks.reserve(two.clone());
+        // Not unloading yet: draining does not wake unload.
+        assert!(!forks.unregister(&one, s1));
+        let s1 = forks.reserve(one.clone());
+        forks.unloading = true;
+        // One fork still left after removing `one`.
+        assert!(!forks.unregister(&one, s1));
+        // Wrong serial must not remove `two`.
+        assert!(!forks.unregister(&two, s1));
+        // Removing the last live fork during unload signals `CLOSED`.
+        assert!(forks.unregister(&two, s2));
     }
 
-    fn start_test_fork(
-        session: &str,
-    ) -> (
-        Runtime,
-        ForkId,
-        MediaSide,
-        ForkHandle,
-        mpsc::Receiver<Event>,
-    ) {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+    fn prepared_handle(session: &str) -> (Runtime, ForkId, ForkHandle) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let (tx, rx) = mpsc::channel();
-        let host = Arc::new(RecordingHost { events: tx });
+        let host = Arc::new(NoopHost);
         let events = EventQueue::start(host.clone(), runtime.handle());
         let id = ForkId {
             session: session.to_string(),
@@ -490,12 +449,9 @@ mod tests {
                 rate: CaptureRate::try_from(8000).unwrap(),
             }),
             codec_rate: 8000,
-            timeouts: Timeouts {
-                connect: Duration::from_millis(5),
-                close: Duration::from_millis(50),
-            },
+            timeouts: Timeouts::default(),
         };
-        let (media, handle) = Fork::start(
+        let (_media, handle, _pending) = Fork::prepare(
             config,
             None,
             host,
@@ -503,21 +459,17 @@ mod tests {
             Resamplers::default(),
             runtime.handle(),
         );
-        (runtime, id, media, handle, rx)
+        (runtime, id, handle)
     }
 
     #[derive(Debug)]
-    struct RecordingHost {
-        events: mpsc::Sender<Event>,
+    struct NoopHost;
+
+    impl EventSink for NoopHost {
+        fn fire(&self, _fork: &ForkId, _event: Event) {}
     }
 
-    impl EventSink for RecordingHost {
-        fn fire(&self, _fork: &ForkId, event: Event) {
-            let _ = self.events.send(event);
-        }
-    }
-
-    impl Host for RecordingHost {
+    impl Host for NoopHost {
         fn break_playback(&self, _session: &str) {}
 
         fn end(&self, _fork: &ForkId) {}
