@@ -208,7 +208,8 @@ impl fmt::Display for ParseError {
     }
 }
 
-/// Validates pre-split `uuid_audio_fork` argument tokens and converts them into a [`Command`].
+/// Parses pre-split `uuid_audio_fork` tokens with FreeSWITCH's positional disambiguation rules,
+/// separating usage errors from unsupported subcommands.
 pub fn parse(tokens: &[String]) -> Result<Command, ParseError> {
     let usage = |reason: &str| Err(ParseError::Usage(reason.to_string()));
     let [session, sub, args @ ..] = tokens else {

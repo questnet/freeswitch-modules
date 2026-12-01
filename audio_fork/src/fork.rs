@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use rtrb::{Producer, RingBuffer};
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde_json::json;
 use tokio::runtime::Handle;
 use tokio::select;
@@ -160,7 +160,8 @@ impl Default for Timeouts {
     }
 }
 
-/// Initial text frame for [`Fork::start`], validated not to exceed [`MAX_TEXT_LEN`].
+/// Initial text frame validated against [`MAX_TEXT_LEN`] upfront so callers reject oversized
+/// metadata before side effects and [`Fork::prepare`] stays infallible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Metadata(String);
 
@@ -219,8 +220,7 @@ pub enum PanicIn {
 pub struct Fork;
 
 impl Fork {
-    /// Spawns the socket task on `runtime`, queueing optional validated `metadata` as the first
-    /// text frame.
+    /// Prepares a fork and spawns its socket task immediately.
     pub fn start(
         config: Config,
         metadata: Option<Metadata>,
@@ -229,6 +229,22 @@ impl Fork {
         resamplers: Resamplers,
         runtime: &Handle,
     ) -> (MediaSide, ForkHandle) {
+        let (media, handle, pending) =
+            Self::prepare(config, metadata, host, events, resamplers, runtime);
+        pending.spawn();
+        (media, handle)
+    }
+
+    /// Builds a fork's media and control handles without spawning its socket task yet so the host
+    /// can attach its media bug before any task or panic supervisor runs.
+    pub fn prepare(
+        config: Config,
+        metadata: Option<Metadata>,
+        host: Arc<dyn Host>,
+        events: &EventQueue,
+        resamplers: Resamplers,
+        runtime: &Handle,
+    ) -> (MediaSide, ForkHandle, PendingFork) {
         assert!(config.codec_rate > 0, "codec rate must be positive");
         let mut state = State::default();
         if let Some(Metadata(metadata)) = metadata {
@@ -271,14 +287,14 @@ impl Fork {
             }
             None => (None, None),
         };
-        let task = runtime.spawn(socket::run(
+        let pending = PendingFork {
             config,
-            shared.clone(),
-            host.clone(),
-            consumer,
+            shared: shared.clone(),
+            host,
+            capture: consumer,
             inbound,
-        ));
-        runtime.spawn(supervise(task, shared.clone(), host, runtime.clone()));
+            runtime: runtime.clone(),
+        };
         let media = MediaSide {
             capture: capture_side,
             playout: playout.map(|playout| PlayoutSide { playout }),
@@ -287,7 +303,47 @@ impl Fork {
                 runtime: runtime.clone(),
             },
         };
-        (media, ForkHandle { shared })
+        (media, ForkHandle { shared }, pending)
+    }
+}
+
+/// Prepared socket task and panic supervisor waiting to be spawned once the host attaches its bug.
+pub struct PendingFork {
+    config: Config,
+    shared: Arc<Shared>,
+    host: Arc<dyn Host>,
+    capture: Option<Consumer<i16>>,
+    inbound: Option<socket::Inbound>,
+    runtime: Handle,
+}
+
+impl fmt::Debug for PendingFork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingFork")
+            .field("id", &self.shared.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingFork {
+    /// Spawns the socket task and its panic supervisor unless the bug was already closed.
+    pub fn spawn(self) {
+        if self.shared.bug_closed.is_cancelled() {
+            return;
+        }
+        let task = self.runtime.spawn(socket::run(
+            self.config,
+            self.shared.clone(),
+            self.host.clone(),
+            self.capture,
+            self.inbound,
+        ));
+        self.runtime.spawn(supervise(
+            task,
+            self.shared,
+            self.host,
+            self.runtime.clone(),
+        ));
     }
 }
 
