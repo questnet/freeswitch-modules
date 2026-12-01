@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use audio_fork::api::{Capture, CaptureRate, Direction, Mix, Playout};
-use audio_fork::events::EventQueue;
+use audio_fork::events::{EventQueue, EventSink};
 use audio_fork::fork::{
     Config, Event, Fork, ForkHandle, ForkId, Host, MediaSide, Resamplers, Timeouts,
 };
@@ -26,12 +26,14 @@ pub struct FakeHost {
     fired: Notify,
 }
 
-impl Host for FakeHost {
+impl EventSink for FakeHost {
     fn fire(&self, _fork: &ForkId, event: Event) {
         self.events.lock().unwrap().push(event);
         self.fired.notify_waiters();
     }
+}
 
+impl Host for FakeHost {
     fn break_playback(&self, session: &str) {
         self.breaks.lock().unwrap().push(session.to_string());
     }

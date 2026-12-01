@@ -99,9 +99,8 @@ impl Event {
     }
 }
 
-/// Host callbacks required by the core, keyed by session UUID so a hung-up call is a no-op.
+/// Per-fork host control callbacks, keyed by session UUID so a hung-up call is a no-op.
 pub trait Host: Send + Sync + 'static {
-    fn fire(&self, fork: &ForkId, event: Event);
     /// Interrupts active playback on the channel (`CF_BREAK`).
     fn break_playback(&self, session: &str);
     /// Removes the fork's media bug after its socket task panicked.
@@ -452,14 +451,10 @@ impl ForkHandle {
         drop(state);
         self.shared.wake.notify_one();
     }
-
-    /// Reports whether the socket task has already ended (e.g. failed connect or panic).
-    pub fn is_ended(&self) -> bool {
-        self.shared.state.lock().phase == Phase::Ended
-    }
 }
 
-/// Extracts a human-readable message from a caught panic payload.
+/// Extracts a string message from a caught panic payload, falling back to a fixed placeholder for
+/// non-string payloads.
 pub fn panic_message(payload: Box<dyn Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(s) => *s,
@@ -487,9 +482,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    /// Queues the event unless the bug's CLOSE ran, or runs while it waits for room; what was queued before
-    /// CLOSE is still fired. A CLOSE between the check and the send lets this one event through,
-    /// accepted as a new fork with the same bugname fires nothing before its handshake.
+    /// Queues `event` unless the bug's CLOSE has already run or arrives while waiting for room.
+    ///
+    /// Events queued before CLOSE still fire. A CLOSE between the cancellation check and the send
+    /// lets this one event through, which is safe because a replacement fork with the same bugname
+    /// fires nothing before its handshake.
     pub async fn fire(&self, event: Event) {
         if self.bug_closed.is_cancelled() {
             return;
@@ -515,7 +512,10 @@ pub(crate) struct State {
     pub phase: Phase,
     pub texts: VecDeque<String>,
     pub bytes: usize,
-    /// Optional final frame submitted via `stop`, sent only during `close()` after regular texts.
+    /// Final frame submitted via `stop`, stored separately from `texts` so `drain_texts` cannot
+    /// send it ahead of capture audio (pinned by `stop_sends_no_audio_after_the_final_text`).
+    ///
+    /// It is `None` until `stop` supplies a text while the connection is open.
     pub final_text: Option<String>,
 }
 
@@ -605,11 +605,24 @@ async fn supervise(
     error!(target: "crit", session = %id.session, "{id}: socket task panicked: {message}");
     shared.fire(panic_event(&message)).await;
     if !shared.bug_closed.is_cancelled() {
-        let _ = runtime.spawn_blocking(move || host.end(&id)).await;
+        let end_id = id.clone();
+        if let Err(err) = runtime.spawn_blocking(move || host.end(&end_id)).await
+            && err.is_panic()
+        {
+            let message = panic_message(err.into_panic());
+            error!(
+                target: "crit",
+                session = %id.session,
+                "{id}: ending fork after panic panicked: {message}"
+            );
+        }
     }
 }
 
-/// Queues a media-thread event on a spawned task so the media thread never blocks on queue space.
+/// Queues a media-thread event on a spawned task so the media thread never waits for queue room.
+///
+/// The task intentionally sends without re-checking `bug_closed` because the event occurred before
+/// CLOSE and a media-callback panic triggers CLOSE immediately, before the task can run.
 fn fire_soon(shared: &Arc<Shared>, runtime: &Handle, event: Event) {
     if shared.bug_closed.is_cancelled() {
         return;

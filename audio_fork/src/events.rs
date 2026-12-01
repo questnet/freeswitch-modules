@@ -11,11 +11,16 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, Receiver, Sender};
 use tracing::error;
 
-use crate::fork::{Event, ForkId, Host, panic_message};
+use crate::fork::{Event, ForkId, panic_message};
 
 /// FreeSWITCH blocks a fire once its own dispatch queue is full (`switch_queue_push`, 10000 events
 /// per dispatch thread); a server that sends events faster is slowed down much earlier here.
 const CAPACITY: usize = 1024;
+
+/// Host callback used by [`EventQueue`] to deliver custom FreeSWITCH events in queue order.
+pub trait EventSink: Send + Sync + 'static {
+    fn fire(&self, fork: &ForkId, event: Event);
+}
 
 /// Cloneable sender into the shared event queue.
 #[derive(Debug, Clone)]
@@ -25,9 +30,9 @@ pub struct EventQueue {
 
 impl EventQueue {
     /// Starts the blocking consumer on `runtime`. It stops once every clone of the queue is dropped.
-    pub fn start(host: Arc<dyn Host>, runtime: &Handle) -> Self {
+    pub fn start(sink: Arc<dyn EventSink>, runtime: &Handle) -> Self {
         let (tx, rx) = mpsc::channel(CAPACITY);
-        runtime.spawn_blocking(move || fire_in_order(host, rx));
+        runtime.spawn_blocking(move || fire_in_order(sink, rx));
         EventQueue { tx }
     }
 
@@ -38,11 +43,11 @@ impl EventQueue {
     }
 }
 
-fn fire_in_order(host: Arc<dyn Host>, mut rx: Receiver<(ForkId, Event)>) {
+fn fire_in_order(sink: Arc<dyn EventSink>, mut rx: Receiver<(ForkId, Event)>) {
     while let Some((fork, event)) = rx.blocking_recv() {
         let subclass = event.subclass();
         // Contain panics per event so one bad fire cannot stop events for every other fork.
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| host.fire(&fork, event))) {
+        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| sink.fire(&fork, event))) {
             let message = panic_message(payload);
             error!(target: "crit", session = %fork.session, "{fork}: firing {} panicked: {message}", subclass.to_string_lossy());
         }
@@ -117,7 +122,7 @@ mod tests {
         fired: Mutex<Vec<Option<Event>>>,
     }
 
-    impl Host for FirstFirePanics {
+    impl EventSink for FirstFirePanics {
         fn fire(&self, _fork: &ForkId, event: Event) {
             let mut fired = self.fired.lock().unwrap();
             if fired.is_empty() {
@@ -127,14 +132,6 @@ mod tests {
             }
             fired.push(Some(event));
         }
-
-        fn break_playback(&self, _session: &str) {
-            unreachable!()
-        }
-
-        fn end(&self, _fork: &ForkId) {
-            unreachable!()
-        }
     }
 
     #[derive(Debug)]
@@ -143,21 +140,13 @@ mod tests {
         unblocked: AtomicBool,
     }
 
-    impl Host for BlockingFire {
+    impl EventSink for BlockingFire {
         fn fire(&self, _fork: &ForkId, _event: Event) {
             if let Some(rx) = self.rx.lock().unwrap().take()
                 && rx.recv_timeout(Duration::from_millis(200)).is_ok()
             {
                 self.unblocked.store(true, Ordering::Release);
             }
-        }
-
-        fn break_playback(&self, _session: &str) {
-            unreachable!()
-        }
-
-        fn end(&self, _fork: &ForkId) {
-            unreachable!()
         }
     }
 }

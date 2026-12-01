@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use audio_fork::api::{Capture, CaptureRate, Direction, Mix, Playout};
-use audio_fork::events::EventQueue;
+use audio_fork::events::{EventQueue, EventSink};
 use audio_fork::fork::{
     Config, Event, Fork, ForkId, Host, MAX_TEXT_LEN, MediaSide, Resamplers, TextError, Timeouts,
 };
@@ -217,8 +217,10 @@ async fn queued_texts_survive_close_while_stalled() {
     let mut conn = server.accept().await;
     host.wait_for(|e| *e == Event::Connect).await;
     conn.stall();
-    // Fill TCP backpressure with 1 MB texts until the outbound text queue fills behind a stalled send.
+    // Fill TCP backpressure with 1 MB texts until the outbound text queue fills behind a stalled
+    // send, so CLOSE arrives while texts are still queued.
     let mut accepted = 0usize;
+    let mut queue_full = false;
     let filler = "x".repeat(MAX_TEXT_LEN - 5);
     for i in 0..64 {
         let payload = format!("{i:04}:{filler}");
@@ -227,14 +229,14 @@ async fn queued_texts_survive_close_while_stalled() {
                 accepted += 1;
                 time::sleep(Duration::from_millis(5)).await;
             }
-            Err(TextError::QueueFull) => break,
+            Err(TextError::QueueFull) => {
+                queue_full = true;
+                break;
+            }
             Err(other) => panic!("unexpected send_text error: {other}"),
         }
     }
-    assert!(
-        accepted >= 4,
-        "expected TCP backpressure after {accepted} MB"
-    );
+    assert!(queue_full, "no backpressure after {accepted} MB");
     media.on_close();
     conn.unstall();
     let mut received = 0usize;
@@ -546,19 +548,19 @@ async fn concurrent_capture_and_playout_run_on_separate_threads() {
         }
     });
     let writer = thread::spawn(move || {
-        let mut mixed = 0usize;
-        for _ in 0..200 {
+        // Poll for up to 5 s, matching `next_played`, so a loaded machine cannot starve the check.
+        for _ in 0..5000 {
             let mut frame = [0i16; 160];
             if playout.on_write_replace(&mut frame) {
-                mixed += 1;
+                return true;
             }
             thread::sleep(Duration::from_millis(1));
         }
-        mixed
+        false
     });
     assert_eq!(conn.audio(320 * 20).await.len(), 320 * 20);
     reader.join().unwrap();
-    assert!(writer.join().unwrap() > 0);
+    assert!(writer.join().unwrap(), "playout never mixed a frame");
     closer.on_close();
 }
 
@@ -633,7 +635,7 @@ impl OrderedKillHost {
     }
 }
 
-impl Host for OrderedKillHost {
+impl EventSink for OrderedKillHost {
     fn fire(&self, _fork: &ForkId, event: Event) {
         match event {
             Event::Connect => self.record("connect"),
@@ -645,7 +647,9 @@ impl Host for OrderedKillHost {
             _ => {}
         }
     }
+}
 
+impl Host for OrderedKillHost {
     fn break_playback(&self, _session: &str) {
         thread::sleep(Duration::from_millis(80));
         self.record("break_playback");
