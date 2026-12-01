@@ -180,7 +180,8 @@ impl FreeSwitch {
         assert!(reply.starts_with("+OK"), "{command}: {reply}");
     }
 
-    /// Executes an ESL API command and returns its reply body.
+    /// Executes an ESL API command and returns its reply body, including `-ERR` and `-USAGE`
+    /// replies, panicking only when the ESL connection itself fails.
     pub async fn api(&self, command: &str) -> String {
         let resp = self
             .client
