@@ -220,7 +220,8 @@ pub enum PanicIn {
 pub struct Fork;
 
 impl Fork {
-    /// Prepares a fork and spawns its socket task immediately.
+    /// Convenience entry point for callers that do not need to attach a host bug before the socket
+    /// task begins.
     pub fn start(
         config: Config,
         metadata: Option<Metadata>,
@@ -287,14 +288,14 @@ impl Fork {
             }
             None => (None, None),
         };
-        let pending = PendingFork {
+        let pending = PendingFork(Some(Prepared {
             config,
             shared: shared.clone(),
             host,
             capture: consumer,
             inbound,
             runtime: runtime.clone(),
-        };
+        }));
         let media = MediaSide {
             capture: capture_side,
             playout: playout.map(|playout| PlayoutSide { playout }),
@@ -308,7 +309,12 @@ impl Fork {
 }
 
 /// Prepared socket task and panic supervisor waiting to be spawned once the host attaches its bug.
-pub struct PendingFork {
+///
+/// Dropping it without calling [`PendingFork::spawn`] marks the fork ended so its [`ForkHandle`]
+/// rejects further `send_text` calls.
+pub struct PendingFork(Option<Prepared>);
+
+struct Prepared {
     config: Config,
     shared: Arc<Shared>,
     host: Arc<dyn Host>,
@@ -320,30 +326,42 @@ pub struct PendingFork {
 impl fmt::Debug for PendingFork {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingFork")
-            .field("id", &self.shared.id)
+            .field("id", &self.0.as_ref().map(|p| &p.shared.id))
             .finish_non_exhaustive()
     }
 }
 
 impl PendingFork {
     /// Spawns the socket task and its panic supervisor unless the bug was already closed.
-    pub fn spawn(self) {
-        if self.shared.bug_closed.is_cancelled() {
+    pub fn spawn(mut self) {
+        let Some(prepared) = self.0.take() else {
+            return;
+        };
+        if prepared.shared.bug_closed.is_cancelled() {
+            prepared.shared.state.lock().phase = Phase::Ended;
             return;
         }
-        let task = self.runtime.spawn(socket::run(
-            self.config,
-            self.shared.clone(),
-            self.host.clone(),
-            self.capture,
-            self.inbound,
+        let task = prepared.runtime.spawn(socket::run(
+            prepared.config,
+            prepared.shared.clone(),
+            prepared.host.clone(),
+            prepared.capture,
+            prepared.inbound,
         ));
-        self.runtime.spawn(supervise(
+        prepared.runtime.spawn(supervise(
             task,
-            self.shared,
-            self.host,
-            self.runtime.clone(),
+            prepared.shared,
+            prepared.host,
+            prepared.runtime.clone(),
         ));
+    }
+}
+
+impl Drop for PendingFork {
+    fn drop(&mut self) {
+        if let Some(prepared) = self.0.take() {
+            prepared.shared.state.lock().phase = Phase::Ended;
+        }
     }
 }
 
